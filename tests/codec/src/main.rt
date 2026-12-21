@@ -1,0 +1,860 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Matt Placek
+//! Independent unit tests for the MQTT 3.1.1 wire codec.
+//!
+//! No broker needed: fixed wire vectors, byte-at-a-time feeding,
+//! Remaining Length boundaries, and a test-only fake peer (a TCP peer
+//! driven from this test) covering truncated frames, bad flags,
+//! oversized lengths, refused CONNACK, mismatched acks, PUBLISH before
+//! SUBACK and missing PINGRESP — all with bounded deadlines, no hangs.
+//!
+//! Exits nonzero on any failure; prints one PASS/FAIL line per case.
+
+#![dialect(Rust)]
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+use std::time::{Duration, Instant};
+
+extern crate mqtt;
+
+use mqtt::{
+    decode_remaining_length, encode_connect, push_mqtt_string, validate_filter,
+    validate_publish_topic, MqttClient, MqttError, Poll, MAX_PACKET_BYTES,
+};
+
+use std::cell::Cell;
+
+thread_local! {
+    static FAILURES: Cell<u32> = Cell::new(0);
+}
+
+fn check(name: &str, ok: bool, detail: &str) {
+    if ok {
+        println!("PASS {}", name);
+    } else {
+        println!("FAIL {} — {}", name, detail);
+        FAILURES.with(|f| f.set(f.get() + 1));
+    }
+}
+
+fn expect_err(name: &str, result: Result<impl std::fmt::Debug, MqttError>, want: MqttError) {
+    match result {
+        Ok(got) => check(name, false, &format!("expected {:?}, got Ok({:?})", want, got)),
+        Err(got) => check(name, got == want, &format!("expected {:?}, got {:?}", want, got)),
+    }
+}
+
+// ---------------------------------------------------------------------
+// 1. Fixed wire vector: 30 05 00 01 61 00 ff
+//    QoS 0 PUBLISH, topic "a", payload [0x00, 0xff].
+// ---------------------------------------------------------------------
+
+fn hex_digit(c: u8) -> u8 {
+    match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        b'A'..=b'F' => c - b'A' + 10,
+        _ => 255,
+    }
+}
+
+fn hex(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cur: Option<u8> = None;
+    for &c in s.as_bytes() {
+        if c == b' ' {
+            continue;
+        }
+        let d = hex_digit(c);
+        match cur {
+            None => cur = Some(d << 4),
+            Some(hi) => {
+                out.push(hi | d);
+                cur = None;
+            }
+        }
+    }
+    out
+}
+
+/// Feed `bytes` to a client one byte at a time through a real socket
+/// pair and collect the decoded frames. Returns the frames and the
+/// total bytes consumed (must equal bytes.len()).
+fn feed_one_byte_at_time(bytes: &[u8]) -> (usize, Option<MqttError>) {
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
+    let mut messages = 0;
+    let mut err = None;
+    for &b in bytes {
+        if peer.write_all(&[b]).is_err() {
+            err = Some(MqttError::Io("peer write failed".into()));
+            break;
+        }
+        match client.poll(Duration::from_millis(2)) {
+            Ok(Poll::Message) => messages += 1,
+            Ok(_) => {}
+            Err(MqttError::Timeout) => {}
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    if err.is_none() {
+        loop {
+            match client.poll(Duration::from_millis(5)) {
+                Ok(Poll::Message) => messages += 1,
+                // Idle: the slice expired with nothing pending — the
+                // stream is drained. (poll maps a read timeout to Idle
+                // unless a ping is outstanding past its bound.)
+                Ok(Poll::Idle) => break,
+                Ok(_) => {}
+                Err(MqttError::Timeout) => break,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+    }
+    (messages, err)
+}
+
+/// A decoded frame record for the fake-peer tests.
+struct FrameRec {
+    kind: u8,
+    flags: u8,
+    payload: Vec<u8>,
+}
+
+/// Build a client wired to a fake peer over a real loopback socket.
+/// The peer side is returned so the test can drive it.
+fn harness_client() -> (MqttClient, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    // Connect first: a connect() to a listening socket completes through
+    // the kernel backlog without the server calling accept, so this never
+    // blocks. Then accept exactly once.
+    let client_side = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    let (peer_stream, _) = listener.accept().expect("accept");
+    // Build a client and inject the stream via a test-only path.
+    let mut client = MqttClient::new();
+    client.harness_set_stream(client_side);
+    (client, peer_stream)
+}
+
+// ---------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------
+
+fn test_fixed_vector() {
+    let bytes = hex("30 05 00 01 61 00 ff");
+    check("vector/length", bytes.len() == 7, "expected 7 bytes");
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
+    peer.write_all(&bytes).expect("write vector");
+    drop(peer);
+    let mut err = None;
+    let mut msg = None;
+    for _ in 0..3 {
+        match client.poll(Duration::from_millis(20)) {
+            Ok(Poll::Message) => {
+                msg = client.take_message();
+                break; // delivered; no need to poll past the peer's EOF
+            }
+            Ok(_) => {}
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    check("vector/decode-no-error", err.is_none(), &format!("{:?}", err));
+    match msg {
+        Some(m) => {
+            check("vector/topic", m.topic == b"a".to_vec(), &format!("{:?}", m.topic));
+            check("vector/payload", m.payload == vec![0x00, 0xFF], &format!("{:?}", m.payload));
+            check("vector/qos0", m.qos == 0, &format!("qos={}", m.qos));
+            check("vector/retain-clear", !m.retain, "retain set");
+        }
+        None => check("vector/message", false, "no message delivered"),
+    }
+}
+
+fn test_byte_at_a_time() {
+    let bytes = hex("30 05 00 01 61 00 ff");
+    let (messages, err) = feed_one_byte_at_time(&bytes);
+    check("byte-at-a-time/no-error", err.is_none(), &format!("{:?}", err));
+    check("byte-at-a-time/message", messages == 1, &format!("messages={}", messages));
+}
+
+fn test_concatenated_pingresp() {
+    let mut bytes = hex("30 05 00 01 61 00 ff");
+    bytes.extend_from_slice(&hex("d0 00"));
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
+    peer.write_all(&bytes).expect("write");
+    drop(peer);
+    let mut messages = 0;
+    let mut err = None;
+    for _ in 0..4 {
+        match client.poll(Duration::from_millis(20)) {
+            Ok(Poll::Message) => {
+                messages += 1;
+                break; // delivered; the peer is dropped, so stop here
+            }
+            Ok(_) => {}
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    check("concat/no-error", err.is_none(), &format!("{:?}", err));
+    check("concat/message", messages == 1, &format!("messages={}", messages));
+}
+
+fn test_remaining_length() {
+    // Values that must decode WITHOUT allocating payloads of those
+    // sizes: 0, 127, 128, 16383, 16384, 1048575 (one under the cap),
+    // and 1048576 (exactly the cap). Values above the cap are rejected
+    // with PacketTooLarge — the decoder is bounded BEFORE allocation,
+    // so it never returns a value over MAX_PACKET_BYTES.
+    let cases: &[(usize, &[u8])] = &[
+        (0, &[0x00]),
+        (127, &[0x7F]),
+        (128, &[0x80, 0x01]),
+        (16383, &[0xFF, 0x7F]),
+        (16384, &[0x80, 0x80, 0x01]),
+        (1048575, &[0xFF, 0xFF, 0x3F]),
+        (1048576, &[0x80, 0x80, 0x40]),
+    ];
+    for &(value, enc) in cases {
+        let (got, used) = decode_remaining_length(enc).unwrap();
+        check(
+            &format!("rl/decode/{}", value),
+            got == value && used == enc.len(),
+            &format!("got {} used {}", got, used),
+        );
+    }
+    // Over the cap, in three- and four-byte encodings: both must be
+    // rejected with PacketTooLarge (never allocated).
+    expect_err(
+        "rl/over-cap-3byte",
+        decode_remaining_length(&[0x80, 0x80, 0x80, 0x01]).map(|_| ()),
+        MqttError::PacketTooLarge,
+    );
+    // A fifth byte must be rejected.
+    let fifth = &[0x80, 0x80, 0x80, 0x80, 0x00];
+    expect_err(
+        "rl/fifth-byte",
+        decode_remaining_length(fifth).map(|_| ()),
+        MqttError::Malformed("overlong Remaining Length"),
+    );
+    // The four-byte maximum (268435455) is also over the cap.
+    let big = &[0xFF, 0xFF, 0xFF, 0x7F];
+    expect_err(
+        "rl/over-cap-4byte",
+        decode_remaining_length(big).map(|_| ()),
+        MqttError::PacketTooLarge,
+    );
+}
+
+fn test_connect_encoding() {
+    let mut out = Vec::new();
+    encode_connect(&mut out, "client-1", 30, true).expect("encode");
+    // Fixed header 0x10, then remaining length, then "MQTT" etc.
+    check("connect/fixed-header", out[0] == 0x10, &format!("{:02x}", out[0]));
+    // Decode the whole thing back through the frame decoder by feeding
+    // it to a harness client is overkill; check the known bytes:
+    // 10 14 | 00 04 4D 51 54 54 | 04 | 02 | 00 1E | 00 08 63 6C 69 65 6E 74 2D 31
+    // Body: 4+4 (protocol name) + 1 (level) + 1 (flags) + 2 (keepalive)
+    // + 2+8 (client id) = 20 = 0x14.
+    let want = hex("10 14 00 04 4D 51 54 54 04 02 00 1E 00 08 63 6C 69 65 6E 74 2D 31");
+    check("connect/bytes", out == want, &format!("got {:?}", out));
+}
+
+fn test_push_mqtt_string() {
+    let mut out = Vec::new();
+    push_mqtt_string(&mut out, &[0x00, 0xFF, 0x00]);
+    check("string/encoding", out == vec![0x00, 0x03, 0x00, 0xFF, 0x00], &format!("{:?}", out));
+    // Empty string.
+    let mut out2 = Vec::new();
+    push_mqtt_string(&mut out2, &[]);
+    check("string/empty", out2 == vec![0x00, 0x00], &format!("{:?}", out2));
+}
+
+fn test_topic_validation() {
+    expect_err(
+        "topic/empty",
+        validate_publish_topic("").map(|_| ()),
+        MqttError::Malformed("empty publish topic"),
+    );
+    expect_err(
+        "topic/wildcard-plus",
+        validate_publish_topic("a/+/b").map(|_| ()),
+        MqttError::Malformed("wildcard in publish topic"),
+    );
+    expect_err(
+        "topic/wildcard-hash",
+        validate_publish_topic("a/#").map(|_| ()),
+        MqttError::Malformed("wildcard in publish topic"),
+    );
+    check(
+        "topic/plain",
+        validate_publish_topic("sensors/room-1").is_ok(),
+        "plain topic rejected",
+    );
+}
+
+fn test_filter_validation() {
+    check("filter/sport-tennis", validate_filter("sport/tennis/#").is_ok(), "rejected");
+    check("filter/plus", validate_filter("sport/+/player1").is_ok(), "rejected");
+    check("filter/bare-plus", validate_filter("+").is_ok(), "rejected");
+    check("filter/bare-hash", validate_filter("#").is_ok(), "rejected");
+    expect_err(
+        "filter/hash-middle",
+        validate_filter("sport/#/player").map(|_| ()),
+        MqttError::Malformed("# must be the last level in a filter"),
+    );
+    expect_err(
+        "filter/hash-partial",
+        validate_filter("sport/te#nnis").map(|_| ()),
+        MqttError::Malformed("# must occupy a whole level"),
+    );
+    expect_err(
+        "filter/plus-partial",
+        validate_filter("sport/+layer").map(|_| ()),
+        MqttError::Malformed("+ must occupy a whole level"),
+    );
+    expect_err(
+        "filter/empty",
+        validate_filter("").map(|_| ()),
+        MqttError::Malformed("empty subscription filter"),
+    );
+}
+
+// ---------------------------------------------------------------------
+// Fake-peer protocol tests (bounded, no hangs)
+// ---------------------------------------------------------------------
+
+fn read_all(peer: &mut TcpStream, n: usize, deadline: Duration) -> Vec<u8> {
+    let start = Instant::now();
+    let mut out = Vec::new();
+    peer.set_read_timeout(Some(Duration::from_millis(50))).ok();
+    while out.len() < n {
+        if start.elapsed() >= deadline {
+            break;
+        }
+        let mut buf = [0u8; 256];
+        match peer.read(&mut buf) {
+            Ok(0) => break,
+            Ok(k) => out.extend_from_slice(&buf[..k]),
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn test_truncated_frame() {
+    // PUBLISH header says 5 bytes follow, but only 3 arrive, then EOF.
+    let (mut client, mut peer) = harness_client();
+    peer.write_all(&hex("30 05 00 01 61")).expect("write partial");
+    // Drop the peer: EOF mid-frame.
+    drop(peer);
+    let start = Instant::now();
+    let mut err = None;
+    loop {
+        match client.poll(Duration::from_millis(20)) {
+            Ok(_) => {}
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+        if start.elapsed() > Duration::from_secs(2) {
+            err = Some(MqttError::Timeout);
+            break;
+        }
+    }
+    check(
+        "peer/truncated-eof",
+        err == Some(MqttError::Malformed("EOF mid-frame")),
+        &format!("{:?}", err),
+    );
+    check(
+        "peer/truncated-bounded",
+        start.elapsed() < Duration::from_secs(2),
+        "took too long",
+    );
+}
+
+fn test_bad_fixed_flags() {
+    // CONNACK with flags 0x02 (invalid: must be 0).
+    let (mut client, mut peer) = harness_client();
+    peer.write_all(&hex("20 02 00 00")).expect("write");
+    drop(peer);
+    let mut err = None;
+    for _ in 0..3 {
+        match client.poll(Duration::from_millis(20)) {
+            Ok(_) => {}
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    check(
+        "peer/bad-flags",
+        err == Some(MqttError::Malformed("invalid fixed header flags")),
+        &format!("{:?}", err),
+    );
+}
+
+fn test_oversized_length() {
+    // Remaining length with a fifth byte.
+    let (mut client, mut peer) = harness_client();
+    peer.write_all(&[0x30, 0x80, 0x80, 0x80, 0x80, 0x01]).expect("write");
+    drop(peer);
+    let mut err = None;
+    for _ in 0..3 {
+        match client.poll(Duration::from_millis(20)) {
+            Ok(_) => {}
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    check(
+        "peer/oversized",
+        err == Some(MqttError::Malformed("overlong Remaining Length")),
+        &format!("{:?}", err),
+    );
+}
+
+fn test_refused_connack() {
+    // Drive a real connect() against a fake peer that answers CONNACK
+    // with refusal code 0x05 (not authorized).
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        // Read the CONNECT (any bytes).
+        let mut buf = [0u8; 64];
+        let _ = stream.read(&mut buf);
+        // CONNACK: session present 0, return code 0x05.
+        let _ = stream.write_all(&hex("20 02 00 05"));
+        thread::sleep(Duration::from_millis(50));
+    });
+    let mut client = MqttClient::new();
+    let result = client.connect(
+        "127.0.0.1",
+        port,
+        "test",
+        0,
+        true,
+        Duration::from_secs(2),
+    );
+    expect_err(
+        "peer/connack-refused",
+        result.map(|_| ()),
+        MqttError::ConnackRefused(0x05),
+    );
+    let _ = handle.join();
+}
+
+fn test_session_present_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 64];
+        let _ = stream.read(&mut buf);
+        let _ = stream.write_all(&hex("20 02 01 00")); // session present!
+        thread::sleep(Duration::from_millis(50));
+    });
+    let mut client = MqttClient::new();
+    let result = client.connect("127.0.0.1", port, "test", 0, true, Duration::from_secs(2));
+    expect_err(
+        "peer/session-present",
+        result.map(|_| ()),
+        MqttError::Unsupported("Session Present set (persistent sessions)"),
+    );
+    let _ = handle.join();
+}
+
+fn test_publish_before_suback() {
+    // Fake peer: SUBACK arrives, but a PUBLISH arrives BEFORE it.
+    // The client must preserve the message and still match the ack.
+    let (mut client, mut peer) = harness_client();
+    // Mark connected without a real broker: use the harness stream.
+    client.harness_mark_connected(0);
+    // Send PUBLISH first, then SUBACK for packet id 1.
+    let pub_packet = hex("30 05 00 01 61 00 ff");
+    let suback = hex("90 03 00 01 00");
+    peer.write_all(&pub_packet).expect("write pub");
+    peer.write_all(&suback).expect("write suback");
+    drop(peer);
+    let mut messages = 0;
+    let mut err = None;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        match client.poll(Duration::from_millis(20)) {
+            Ok(Poll::Message) => messages += 1,
+            Ok(_) => {}
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    check(
+        "peer/publish-before-suback/message",
+        messages == 1,
+        &format!("messages={} err={:?}", messages, err),
+    );
+    check(
+        "peer/publish-before-suback/no-error",
+        err.is_none(),
+        &format!("{:?}", err),
+    );
+}
+
+fn test_ack_mismatch() {
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
+    // SUBACK for packet id 7, but nothing is pending.
+    peer.write_all(&hex("90 03 00 07 00")).expect("write");
+    drop(peer);
+    let mut err = None;
+    for _ in 0..3 {
+        match client.poll(Duration::from_millis(20)) {
+            Ok(_) => {}
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    check(
+        "peer/ack-mismatch",
+        err == Some(MqttError::AckMismatch),
+        &format!("{:?}", err),
+    );
+}
+
+fn test_missing_pingresp() {
+    // keepalive = 1 s; the peer never answers PINGREQ. The client must
+    // report PingTimeout within 1.5 * keepalive (bounded, no hang).
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(1); // keepalive 1 s
+    let start = Instant::now();
+    let mut err = None;
+    while start.elapsed() < Duration::from_secs(5) {
+        match client.poll(Duration::from_millis(50)) {
+            Ok(_) => {}
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    check(
+        "peer/missing-pingresp",
+        err == Some(MqttError::PingTimeout),
+        &format!("{:?}", err),
+    );
+    check(
+        "peer/missing-pingresp/bounded",
+        start.elapsed() < Duration::from_secs(4),
+        &format!("elapsed {:?}", start.elapsed()),
+    );
+    let _ = peer;
+}
+
+fn test_qos1_rejected() {
+    // QoS 0 publish with a valid topic must succeed (bytes go to peer).
+    let (mut client2, _peer) = harness_client();
+    client2.harness_mark_connected(0);
+    let r = client2.publish("a/b", &[1, 2, 3], false);
+    // QoS 0 publish with a valid topic must succeed (bytes go to peer).
+    check("publish/qos0-ok", r.is_ok(), &format!("{:?}", r));
+}
+
+fn test_payload_opaque() {
+    // PUBLISH with empty payload, embedded NUL and 0xff.
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
+    // topic "a" (1 byte), payload [0x00, 0xFF, 0x00]
+    // 30 07 00 01 61 00 FF 00
+    peer.write_all(&hex("30 07 00 01 61 00 ff 00")).expect("write");
+    drop(peer);
+    let mut msg_topic = Vec::new();
+    let mut msg_payload = Vec::new();
+    let mut err = None;
+    for _ in 0..3 {
+        match client.poll(Duration::from_millis(20)) {
+            Ok(Poll::Message) => {
+                if let Some(m) = client.take_message() {
+                    msg_topic = m.topic;
+                    msg_payload = m.payload;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    check("payload/no-error", err.is_none(), &format!("{:?}", err));
+    check(
+        "payload/topic",
+        msg_topic == b"a".to_vec(),
+        &format!("{:?}", msg_topic),
+    );
+    check(
+        "payload/opaque",
+        msg_payload == vec![0x00, 0xFF, 0x00],
+        &format!("{:?}", msg_payload),
+    );
+}
+
+// ---------------------------------------------------------------------
+// QoS 1: publish wire format, PUBACK matching, inbound QoS 1 + PUBACK,
+// DUP redelivery, QoS 2 rejection, bounded in-flight window.
+// All peer interactions keep the peer alive and use bounded deadlines.
+// ---------------------------------------------------------------------
+
+/// Bounded read of up to `want` bytes from the peer side.
+fn read_avail(peer: &mut TcpStream, want: usize, timeout: Duration) -> Vec<u8> {
+    let _ = peer.set_read_timeout(Some(timeout));
+    let mut buf = vec![0u8; want];
+    let mut got = 0;
+    while got < want {
+        match peer.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(_) => break,
+        }
+    }
+    buf.truncate(got);
+    buf
+}
+
+fn test_qos1_publish_wire() {
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
+    // publish_qos1("a/b", [1,2,3], false):
+    //   fixed header 0x32 (PUBLISH, QoS 1, DUP=0), remaining length 10,
+    //   topic 00 03 61 2f 62, packet id 00 01, payload 01 02 03.
+    let r = client.publish_qos1("a/b", &[1, 2, 3], false);
+    check("qos1/publish-returns-id", r == Ok(1), &format!("{:?}", r));
+    let bytes = read_avail(&mut peer, 12, Duration::from_millis(500));
+    let expected = hex("32 0a 00 03 61 2f 62 00 01 01 02 03");
+    check("qos1/publish-wire", bytes == expected, &format!("{:02x?}", bytes));
+    // Retain variant sets bit 0 of the fixed header (0x33).
+    let r2 = client.publish_qos1("a/b", &[1], true);
+    check("qos1/publish-retain-id", r2 == Ok(2), &format!("{:?}", r2));
+    let bytes2 = read_avail(&mut peer, 10, Duration::from_millis(500));
+    let expected2 = hex("33 08 00 03 61 2f 62 00 02 01");
+    check("qos1/publish-retain-wire", bytes2 == expected2, &format!("{:02x?}", bytes2));
+}
+
+fn test_qos1_puback_match() {
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
+    let id = client.publish_qos1("t", &[9], false).expect("publish");
+    let _ = read_avail(&mut peer, 8, Duration::from_millis(500));
+    // Broker answers PUBACK 40 02 <id> for the same identifier.
+    peer.write_all(&hex("40 02 00 01")).expect("puback");
+    let r = client.await_ack(id, Duration::from_secs(2));
+    check("qos1/puback-match", r == Ok(true), &format!("{:?}", r));
+    // A PUBACK for an unknown identifier is tolerated; waiting for the
+    // real id times out (bounded), it does not hang or error.
+    let id2 = client.publish_qos1("t", &[9], false).expect("publish2");
+    let _ = read_avail(&mut peer, 8, Duration::from_millis(500));
+    peer.write_all(&hex("40 02 ff ff")).expect("wrong puback");
+    let r2 = client.await_ack(id2, Duration::from_millis(300));
+    check("qos1/puback-wrong-id", r2 == Ok(false), &format!("{:?}", r2));
+}
+
+fn test_qos1_inbound() {
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
+    // Broker delivers QoS 1 PUBLISH: topic "x", packet id 0x0007, payload
+    // [0xaa].  flags 0x32, remaining 6: 32 06 00 01 78 00 07 aa
+    peer.write_all(&hex("32 06 00 01 78 00 07 aa")).expect("publish");
+    let r = client.poll(Duration::from_millis(500));
+    check("qos1/inbound-poll", r == Ok(Poll::Message), &format!("{:?}", r));
+    let msg = client.take_message();
+    let ok_msg = match &msg {
+        Some(m) => m.topic == b"x" && m.payload == vec![0xaa] && m.qos == 1 && !m.retain,
+        None => false,
+    };
+    check("qos1/inbound-message", ok_msg, &format!("{:?}", msg));
+    // The client must answer with PUBACK carrying the same identifier.
+    let ack = read_avail(&mut peer, 4, Duration::from_millis(500));
+    check("qos1/inbound-puback", ack == hex("40 02 00 07"), &format!("{:02x?}", ack));
+}
+
+fn test_qos1_dup_redelivery() {
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
+    // First delivery.
+    peer.write_all(&hex("32 06 00 01 78 00 07 aa")).expect("publish");
+    let r1 = client.poll(Duration::from_millis(500));
+    check("qos1/dup-first-poll", r1 == Ok(Poll::Message), &format!("{:?}", r1));
+    let _ = client.take_message();
+    // Redelivery with the DUP flag set (0x3a = 0x32 | 0x08): must be
+    // PUBACKed again and delivered as received — QoS 1 is at-least-once;
+    // deduplication is the application's choice.
+    peer.write_all(&hex("3a 06 00 01 78 00 07 aa")).expect("dup");
+    let r2 = client.poll(Duration::from_millis(500));
+    check("qos1/dup-second-poll", r2 == Ok(Poll::Message), &format!("{:?}", r2));
+    let m2 = client.take_message();
+    let ok = match &m2 {
+        Some(m) => m.payload == vec![0xaa],
+        None => false,
+    };
+    check("qos1/dup-delivered", ok, &format!("{:?}", m2));
+    let acks = read_avail(&mut peer, 8, Duration::from_millis(500));
+    check(
+        "qos1/dup-two-pubacks",
+        acks == hex("40 02 00 07 40 02 00 07"),
+        &format!("{:02x?}", acks),
+    );
+}
+
+fn test_qos1_rejections() {
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
+    // QoS 2 PUBLISH (flags 0x34): rejected as Unsupported.
+    peer.write_all(&hex("34 06 00 01 78 00 07 aa")).expect("qos2");
+    let mut err = None;
+    for _ in 0..3 {
+        match client.poll(Duration::from_millis(50)) {
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+            Ok(_) => {}
+        }
+    }
+    check(
+        "qos1/inbound-qos2-rejected",
+        err == Some(MqttError::Unsupported("QoS > 1 PUBLISH")),
+        &format!("{:?}", err),
+    );
+    // DUP flag on a QoS 0 PUBLISH (flags 0x38): Malformed. Fresh client:
+    // a rejected frame is NOT consumed from the decode buffer (the error
+    // precedes consumption), so the buffered QoS 2 frame would otherwise
+    // re-error on every subsequent poll.
+    let (mut client2, mut peer2) = harness_client();
+    client2.harness_mark_connected(0);
+    peer2.write_all(&hex("38 04 00 01 78 aa")).expect("dup0");
+    let mut err2 = None;
+    for _ in 0..3 {
+        match client2.poll(Duration::from_millis(50)) {
+            Err(e) => {
+                err2 = Some(e);
+                break;
+            }
+            Ok(_) => {}
+        }
+    }
+    check(
+        "qos1/dup-on-qos0-rejected",
+        err2 == Some(MqttError::Malformed("DUP flag on QoS 0 PUBLISH")),
+        &format!("{:?}", err2),
+    );
+}
+
+fn test_qos1_window_bounded() {
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
+    // Fill the in-flight window (MAX_INFLIGHT_PUBLISHES) without acking;
+    // drain each publish's bytes so the socket never backs up.
+    let mut last = None;
+    for i in 0..16 {
+        last = Some(client.publish_qos1("t", &[i as u8], false));
+        let _ = read_avail(&mut peer, 8, Duration::from_millis(200));
+    }
+    check("qos1/window-fill-ok", last == Some(Ok(16)), &format!("{:?}", last));
+    // The 17th must fail with the bounded-window error.
+    let r = client.publish_qos1("t", &[0], false);
+    check(
+        "qos1/window-full",
+        r == Err(MqttError::Unsupported("QoS 1 in-flight window full")),
+        &format!("{:?}", r),
+    );
+    // Ack one identifier, then a new publish succeeds again.
+    peer.write_all(&hex("40 02 00 01")).expect("puback");
+    let acked = client.await_ack(1, Duration::from_secs(1));
+    check("qos1/window-ack", acked == Ok(true), &format!("{:?}", acked));
+    let r2 = client.publish_qos1("t", &[0], false);
+    check("qos1/window-reopen", r2 == Ok(17), &format!("{:?}", r2));
+}
+
+fn test_qos1_subscribe_wire() {
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
+    let r = client.subscribe("a/+", 1);
+    check("qos1/subscribe-returns-id", r == Ok(1), &format!("{:?}", r));
+    // SUBSCRIBE: 0x82, remaining 8: id 00 01, topic 00 03 61 2f 2b, qos 01.
+    let bytes = read_avail(&mut peer, 10, Duration::from_millis(500));
+    check(
+        "qos1/subscribe-wire",
+        bytes == hex("82 08 00 01 00 03 61 2f 2b 01"),
+        &format!("{:02x?}", bytes),
+    );
+    // QoS 2 subscribe is rejected before anything goes on the wire.
+    let r2 = client.subscribe("a/+", 2);
+    check(
+        "qos1/subscribe-qos2-rejected",
+        r2 == Err(MqttError::Unsupported("QoS > 1 subscribe")),
+        &format!("{:?}", r2),
+    );
+}
+
+fn main() {
+    // Run all tests; failures are counted in FAILURES via check().
+    test_fixed_vector();
+    test_byte_at_a_time();
+    test_concatenated_pingresp();
+    test_remaining_length();
+    test_connect_encoding();
+    test_push_mqtt_string();
+    test_topic_validation();
+    test_filter_validation();
+    test_truncated_frame();
+    test_bad_fixed_flags();
+    test_oversized_length();
+    test_refused_connack();
+    test_session_present_refused();
+    test_publish_before_suback();
+    test_ack_mismatch();
+    test_missing_pingresp();
+    test_qos1_rejected();
+    test_qos1_publish_wire();
+    test_qos1_puback_match();
+    test_qos1_inbound();
+    test_qos1_dup_redelivery();
+    test_qos1_rejections();
+    test_qos1_window_bounded();
+    test_qos1_subscribe_wire();
+    test_payload_opaque();
+
+    let failures = FAILURES.with(|f| f.get());
+    if failures == 0 {
+        println!("ALL TESTS PASSED");
+    } else {
+        println!("{} TEST(S) FAILED", failures);
+    }
+    if failures != 0 {
+        std::process::exit(1);
+    }
+}

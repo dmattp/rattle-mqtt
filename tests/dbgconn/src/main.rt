@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Matt Placek
+#![never_panics]
+#![dialect(Rust)]
+
+use std::io;
+use std::time::Duration;
+use mqtt::{MqttClient, MqttError};
+
+const ERROR: u32 = 2;
+
+fn emit(msg: &str) {
+    let _ = io::write(ERROR, msg.as_bytes());
+    let _ = io::write(ERROR, b"\n");
+}
+
+#[never_panics]
+fn main() -> u8 {
+    emit("start");
+    let mut client = MqttClient::new();
+    let deadline = Duration::from_secs(5);
+    match client.connect("127.0.0.1", 18899, "dbg", 30, true, deadline) {
+        Ok(()) => emit("connected ok"),
+        Err(e) => emit(&format!("connect err: {}", e)),
+    }
+    0
+}

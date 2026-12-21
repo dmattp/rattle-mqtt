@@ -1,0 +1,14 @@
+bazel_dep(name = "rattle")
+
+# The Rattle toolchain (github.com/anthropics/rattle) keeps its Bazel module
+# root in the `rattle/` subdirectory, which git_override cannot select, so
+# the toolchain is resolved from a local checkout pinned to the commit below.
+#
+# Easiest: run scripts/fetch-toolchain.sh — it clones the pinned commit and
+# inserts the override stanza between the markers. Or add it by hand:
+#
+# --- toolchain override (managed by scripts/fetch-toolchain.sh) ---
+# --- end toolchain override ---
+#
+# Pinned toolchain commit (Rattle "Initial release"):
+#   3237c1496bb7566637d2bacf51c67d8c984d4e56

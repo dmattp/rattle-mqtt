@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Matt Placek
+//! Tiny MQTT subscriber example built on library/mqtt.
+//!
+//! Usage: subscriber --host H --port P --id ID --filter F [--count N] [--keepalive S] [--qos N] [--unsubscribe]
+//!
+//! Connects, subscribes to F (QoS 0 by default; --qos 1 requests QoS 1), signals readiness on stderr after the
+//! matching SUBACK ("READY <filter>"), then prints each received
+//! message to stdout as "<topic>\n<payload>" (payload raw, may be
+//! empty). Polls until --count messages arrived (or forever with
+//! --count 0), servicing keepalive. Diagnostics go to stderr.
+//! Exit code 0 on success.
+
+#![never_panics]
+#![dialect(Rust)]
+
+use std::env;
+use std::io;
+use std::time::Duration;
+
+use mqtt::{MqttClient, MqttError, Poll};
+
+const OUTPUT: u32 = 1;
+const ERROR: u32 = 2;
+
+fn write_all_fd(fd: u32, bytes: &[u8]) -> Result<(), MqttError> {
+    let mut written = 0usize;
+    while written < bytes.len() {
+        match io::write(fd, &bytes[written..]) {
+            Ok(n) => written += n,
+            Err(_) => return Err(MqttError::Io("write failed".to_string())),
+        }
+    }
+    Ok(())
+}
+
+fn emit_error(msg: &str) {
+    let _ = write_all_fd(ERROR, msg.as_bytes());
+    let _ = write_all_fd(ERROR, b"\n");
+}
+
+fn emit_ready(filter: &str) {
+    let mut line = String::from("READY ");
+    line.push_str(filter);
+    line.push('\n');
+    let _ = write_all_fd(ERROR, line.as_bytes());
+}
+
+fn emit_message(topic: &[u8], payload: &[u8]) {
+    // Raw bytes to stdout: topic, newline, payload (opaque), newline.
+    let _ = write_all_fd(OUTPUT, topic);
+    let _ = write_all_fd(OUTPUT, b"\n");
+    let _ = write_all_fd(OUTPUT, payload);
+    let _ = write_all_fd(OUTPUT, b"\n");
+}
+
+#[never_panics]
+fn main() -> u8 {
+    let mut args = env::args();
+    let _program = args.next_bytes();
+
+    let mut host = "127.0.0.1".to_string();
+    let mut port: u16 = 1883;
+    let mut client_id = "rattle-sub".to_string();
+    let mut filter = String::new();
+    let mut count: u64 = 0; // 0 = run forever
+    let mut keepalive_secs: u16 = 30;
+    let mut qos: u8 = 0;
+    let mut unsub_after_ack = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--host" => {
+                if let Some(v) = args.next() {
+                    host = v;
+                }
+            }
+            "--port" => {
+                if let Some(v) = args.next() {
+                    match v.parse::<u16>() {
+                        Ok(p) => port = p,
+                        Err(_) => {
+                            emit_error("invalid --port");
+                            return 1;
+                        }
+                    }
+                }
+            }
+            "--id" => {
+                if let Some(v) = args.next() {
+                    client_id = v;
+                }
+            }
+            "--filter" => {
+                if let Some(v) = args.next() {
+                    filter = v;
+                }
+            }
+            "--count" => {
+                if let Some(v) = args.next() {
+                    match v.parse::<u64>() {
+                        Ok(n) => count = n,
+                        Err(_) => {
+                            emit_error("invalid --count");
+                            return 1;
+                        }
+                    }
+                }
+            }
+            "--keepalive" => {
+                if let Some(v) = args.next() {
+                    match v.parse::<u16>() {
+                        Ok(k) => keepalive_secs = k,
+                        Err(_) => {
+                            emit_error("invalid --keepalive");
+                            return 1;
+                        }
+                    }
+                }
+            }
+            "--qos" => {
+                if let Some(v) = args.next() {
+                    match v.parse::<u8>() {
+                        Ok(n) if n <= 1 => qos = n,
+                        _ => {
+                            emit_error("unsupported --qos (0 or 1 only; QoS>1 is not supported)");
+                            return 1;
+                        }
+                    }
+                }
+            }
+            "--unsubscribe" => {
+                unsub_after_ack = true;
+            }
+            _ => {
+                emit_error("unknown argument");
+                return 1;
+            }
+        }
+    }
+
+    if filter.is_empty() {
+        emit_error("--filter is required");
+        return 1;
+    }
+
+    let deadline = Duration::from_secs(5);
+    let mut client = MqttClient::new();
+    match client.connect(&host, port, &client_id, keepalive_secs, true, deadline) {
+        Ok(()) => {}
+        Err(e) => {
+            emit_error(&format!("connect failed: {}", e));
+            return 1;
+        }
+    }
+
+    // Subscribe and wait for the matching SUBACK.
+    let packet_id = match client.subscribe(&filter, qos) {
+        Ok(id) => id,
+        Err(e) => {
+            emit_error(&format!("subscribe failed: {}", e));
+            let _ = client.disconnect();
+            return 1;
+        }
+    };
+    match client.await_ack(packet_id, deadline) {
+        Ok(true) => {}
+        Ok(false) => {
+            emit_error("SUBACK timed out");
+            let _ = client.disconnect();
+            return 1;
+        }
+        Err(e) => {
+            emit_error(&format!("SUBACK failed: {}", e));
+            let _ = client.disconnect();
+            return 1;
+        }
+    }
+
+    // Signal readiness on stderr AFTER the matching SUBACK.
+    emit_ready(&filter);
+
+    // Optional: unsubscribe immediately, await the matching UNSUBACK, and
+    // signal on stderr. Used by the integration suite to prove that a
+    // removed filter stops receiving.
+    if unsub_after_ack {
+        let un_id = match client.unsubscribe(&filter) {
+            Ok(id) => id,
+            Err(e) => {
+                emit_error(&format!("unsubscribe failed: {}", e));
+                let _ = client.disconnect();
+                return 1;
+            }
+        };
+        match client.await_ack(un_id, deadline) {
+            Ok(true) => {}
+            Ok(false) => {
+                emit_error("UNSUBACK timed out");
+                let _ = client.disconnect();
+                return 1;
+            }
+            Err(e) => {
+                emit_error(&format!("UNSUBACK failed: {}", e));
+                let _ = client.disconnect();
+                return 1;
+            }
+        }
+        let _ = write_all_fd(ERROR, b"UNSUBACKED\n");
+    }
+
+    let mut received: u64 = 0;
+    let poll_slice = Duration::from_millis(250);
+    loop {
+        if count > 0 && received >= count {
+            break;
+        }
+        match client.poll(poll_slice) {
+            Ok(Poll::Message) => {
+                if let Some(msg) = client.take_message() {
+                    emit_message(msg.topic.as_slice(), msg.payload.as_slice());
+                    received += 1;
+                }
+            }
+            Ok(Poll::Idle) => {}
+            Ok(Poll::PingResp) => {}
+            Err(MqttError::Timeout) => {
+                // Slice expired with a ping outstanding; keep polling.
+            }
+            Err(MqttError::Disconnected) => {
+                emit_error("disconnected while polling");
+                let _ = client.disconnect();
+                return 1;
+            }
+            Err(e) => {
+                emit_error(&format!("poll failed: {}", e));
+                let _ = client.disconnect();
+                return 1;
+            }
+        }
+    }
+
+    match client.disconnect() {
+        Ok(()) => {}
+        Err(e) => {
+            emit_error(&format!("disconnect failed: {}", e));
+            return 1;
+        }
+    }
+
+    0
+}
