@@ -162,13 +162,32 @@ stop_broker() {
     BROKER_PID=""
 }
 
-# Clean up every process this test started.
+# Clean up every process this test started, and the temp broker home this
+# run created. The home is a mktemp dir under /tmp; removing it is guarded
+# to that exact prefix so a mis-set BROKER_HOME can never rm -rf anything
+# else. Without this, every run leaks its home — and because the suite
+# exports it as $HOME, any bazel invoked under it leaves a full multi-GB
+# output base behind (the disk-full failure class of 2026-12-21).
 cleanup() {
     stop_broker
     # Kill any leftover background jobs from this shell.
     jobs -p 2>/dev/null | while read -r pid; do
         kill "$pid" 2>/dev/null
     done
+    case "${BROKER_HOME:-}" in
+        /tmp/rattle-mqtt-home.??????)
+            # Stop any bazel server still holding this home's output base
+            # open — an unlinked-but-open file keeps its bytes allocated,
+            # so rm alone would not reclaim the space.
+            for pid in $(grep -l "$BROKER_HOME" /proc/[0-9]*/cmdline 2>/dev/null |
+                    cut -d/ -f3); do
+                kill "$pid" 2>/dev/null
+            done
+            # Bazel marks its outputs read-only; make them removable first.
+            chmod -R u+w "$BROKER_HOME" 2>/dev/null
+            rm -rf "$BROKER_HOME"
+            ;;
+    esac
 }
 trap cleanup EXIT
 
