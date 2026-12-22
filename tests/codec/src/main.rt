@@ -362,6 +362,7 @@ fn read_all(peer: &mut TcpStream, n: usize, deadline: Duration) -> Vec<u8> {
 fn test_truncated_frame() {
     // PUBLISH header says 5 bytes follow, but only 3 arrive, then EOF.
     let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
     peer.write_all(&hex("30 05 00 01 61")).expect("write partial");
     // Drop the peer: EOF mid-frame.
     drop(peer);
@@ -393,9 +394,10 @@ fn test_truncated_frame() {
 }
 
 fn test_bad_fixed_flags() {
-    // CONNACK with flags 0x02 (invalid: must be 0).
+    // CONNACK with flags 0x02 (invalid: must be 0): fixed header 0x22.
     let (mut client, mut peer) = harness_client();
-    peer.write_all(&hex("20 02 00 00")).expect("write");
+    client.harness_mark_connected(0);
+    peer.write_all(&hex("22 02 00 00")).expect("write");
     drop(peer);
     let mut err = None;
     for _ in 0..3 {
@@ -417,6 +419,7 @@ fn test_bad_fixed_flags() {
 fn test_oversized_length() {
     // Remaining length with a fifth byte.
     let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
     peer.write_all(&[0x30, 0x80, 0x80, 0x80, 0x80, 0x01]).expect("write");
     drop(peer);
     let mut err = None;
@@ -493,25 +496,36 @@ fn test_publish_before_suback() {
     let (mut client, mut peer) = harness_client();
     // Mark connected without a real broker: use the harness stream.
     client.harness_mark_connected(0);
-    // Send PUBLISH first, then SUBACK for packet id 1.
+    // Register a real pending subscribe so the SUBACK has something to
+    // match: subscribe() writes the SUBSCRIBE to the peer (harmless here)
+    // and records the packet id.
+    let id = client.subscribe("a", 0).expect("subscribe");
+    // Send PUBLISH first, then SUBACK for the id subscribe() used.
     let pub_packet = hex("30 05 00 01 61 00 ff");
-    let suback = hex("90 03 00 01 00");
+    let suback = vec![0x90, 0x03, (id >> 8) as u8, (id & 0xFF) as u8, 0x00];
     peer.write_all(&pub_packet).expect("write pub");
     peer.write_all(&suback).expect("write suback");
-    drop(peer);
     let mut messages = 0;
     let mut err = None;
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(2) {
+    // Keep the peer alive while polling: an Idle poll after the message
+    // means both frames were consumed without a protocol error. An EOF
+    // would (correctly) report Disconnected, so drop only after polling.
+    while start.elapsed() < Duration::from_secs(2) && err.is_none() {
         match client.poll(Duration::from_millis(20)) {
             Ok(Poll::Message) => messages += 1,
-            Ok(_) => {}
+            Ok(_) => {
+                if messages >= 1 {
+                    break;
+                }
+            }
             Err(e) => {
                 err = Some(e);
                 break;
             }
         }
     }
+    drop(peer);
     check(
         "peer/publish-before-suback/message",
         messages == 1,
@@ -557,6 +571,10 @@ fn test_missing_pingresp() {
     while start.elapsed() < Duration::from_secs(5) {
         match client.poll(Duration::from_millis(50)) {
             Ok(_) => {}
+            // poll reports Err(Timeout) when the slice expires with a
+            // PINGREQ still outstanding; the documented contract is to
+            // keep looping. PingTimeout fires at 1.5 * keepalive.
+            Err(MqttError::Timeout) => {}
             Err(e) => {
                 err = Some(e);
                 break;
@@ -590,8 +608,9 @@ fn test_payload_opaque() {
     let (mut client, mut peer) = harness_client();
     client.harness_mark_connected(0);
     // topic "a" (1 byte), payload [0x00, 0xFF, 0x00]
-    // 30 07 00 01 61 00 FF 00
-    peer.write_all(&hex("30 07 00 01 61 00 ff 00")).expect("write");
+    // body = 00 01 61 00 FF 00 (6 bytes), so Remaining Length is 06:
+    // 30 06 00 01 61 00 FF 00
+    peer.write_all(&hex("30 06 00 01 61 00 ff 00")).expect("write");
     drop(peer);
     let mut msg_topic = Vec::new();
     let mut msg_payload = Vec::new();
@@ -603,6 +622,7 @@ fn test_payload_opaque() {
                     msg_topic = m.topic;
                     msg_payload = m.payload;
                 }
+                break; // delivered; no need to poll past the peer's EOF
             }
             Ok(_) => {}
             Err(e) => {
