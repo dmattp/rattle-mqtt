@@ -21,7 +21,8 @@ extern crate mqtt;
 
 use mqtt::{
     decode_remaining_length, encode_connect, push_mqtt_string, validate_filter,
-    validate_publish_topic, MqttClient, MqttError, Poll, MAX_PACKET_BYTES,
+    validate_publish_topic, MqttClient, MqttError, Poll, MAX_INBOUND_MESSAGES,
+    MAX_PACKET_BYTES,
 };
 
 use std::cell::Cell;
@@ -799,6 +800,23 @@ fn test_qos1_window_bounded() {
     check("qos1/window-reopen", r2 == Ok(17), &format!("{:?}", r2));
 }
 
+fn test_packet_id_wrap_skips_outstanding() {
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
+    // First publish takes id 1 and leaves it outstanding (unacked).
+    let a = client.publish_qos1("t", &[1], false);
+    check("pktid/first-is-1", a == Ok(1), &format!("{:?}", a));
+    let _ = read_avail(&mut peer, 8, Duration::from_millis(200));
+    // Position the allocator at the still-outstanding id 1, exactly as a
+    // full wrap (u16::MAX -> 1) would. The next publish must skip 1 and
+    // take 2 — reusing an in-flight id would let a stale ack close the
+    // wrong request.
+    client.harness_set_next_packet_id(1);
+    let b = client.publish_qos1("t", &[2], false);
+    check("pktid/wrap-skips-outstanding", b == Ok(2), &format!("{:?}", b));
+    let _ = read_avail(&mut peer, 8, Duration::from_millis(200));
+}
+
 fn test_qos1_subscribe_wire() {
     let (mut client, mut peer) = harness_client();
     client.harness_mark_connected(0);
@@ -817,6 +835,125 @@ fn test_qos1_subscribe_wire() {
         "qos1/subscribe-qos2-rejected",
         r2 == Err(MqttError::Unsupported("QoS > 1 subscribe")),
         &format!("{:?}", r2),
+    );
+}
+
+
+fn test_suback_missing_return_code() {
+    // MQTT 3.1.1 3.9.3: SUBACK carries at least one return code after the
+    // packet id. A 2-byte SUBACK (id only) is malformed and must be
+    // rejected — reading the return code at payload[2] would be an
+    // out-of-bounds read.
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
+    let id = client.subscribe("t/+", 0).expect("subscribe");
+    check("suback-oob/subscribe-id", id == 1, &format!("id={}", id));
+    let _ = read_avail(&mut peer, 7, Duration::from_millis(500));
+    // SUBACK, remaining length 2, packet id 0x0001, NO return code.
+    peer.write_all(&hex("90 02 00 01")).expect("short suback");
+    let r = client.poll(Duration::from_millis(500));
+    check(
+        "suback-oob/malformed-not-oob",
+        r == Err(MqttError::Malformed("SUBACK missing return code")),
+        &format!("{:?}", r),
+    );
+}
+
+fn test_await_ack_defers_unrelated_ack() {
+    // While awaiting ack A, an unrelated ack B must not be consumed:
+    // consuming it would destroy B's completion signal, and a later
+    // await_ack(B) could then never observe the (already delivered) PUBACK.
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
+    let a = client.publish_qos1("t", &[1], false).expect("publish a");
+    let b = client.publish_qos1("t", &[2], false).expect("publish b");
+    check("defer/b-ids", a == 1 && b == 2, &format!("a={} b={}", a, b));
+    let _ = read_avail(&mut peer, 18, Duration::from_millis(500));
+    // PUBACK for B arrives first, then PUBACK for A.
+    peer.write_all(&hex("40 02 00 02")).expect("puback b");
+    peer.write_all(&hex("40 02 00 01")).expect("puback a");
+    let ra = client.await_ack(a, Duration::from_secs(2));
+    check("defer/a-matched", ra == Ok(true), &format!("{:?}", ra));
+    // B's PUBACK was deferred, not eaten: awaiting B still completes.
+    let rb = client.await_ack(b, Duration::from_millis(500));
+    check("defer/b-still-completes", rb == Ok(true), &format!("{:?}", rb));
+}
+
+fn test_inbound_overflow_not_acked() {
+    // A dropped inbound QoS 1 message must NOT be acknowledged: PUBACK
+    // before the capacity check made the broker stop redelivering a
+    // message the client then threw away (acked-then-dropped, breaking
+    // at-least-once). Overflow must leave the message unacked.
+    //
+    // The queue only grows while frames are handled without delivery —
+    // that is await_ack's drain — so the flood rides an await_ack.
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
+    let out_id = client.publish_qos1("t", &[1], false).expect("publish");
+    let _ = read_avail(&mut peer, 8, Duration::from_millis(500));
+    // Flood MAX_INBOUND_MESSAGES+1 QoS 1 PUBLISH frames (topic "x",
+    // ids 1000..=1256, payload [0]): flags 0x32, remaining 6. The queue
+    // holds 256 (MAX_INBOUND_MESSAGES); the 257th must overflow WITHOUT
+    // a PUBACK for id 1256 (0x04E8).
+    let mut feed = Vec::new();
+    for id in 1000u16..=1256u16 {
+        feed.extend_from_slice(&hex(&format!("32 06 00 01 78 {:02x} {:02x} 00", id >> 8, id & 0xFF)));
+    }
+    peer.write_all(&feed).expect("flood");
+    let r = client.await_ack(out_id, Duration::from_secs(2));
+    check(
+        "overflow/reported",
+        r == Err(MqttError::InboundOverflow),
+        &format!("{:?}", r),
+    );
+    check(
+        "overflow/queue-full",
+        client.inbound_len() == MAX_INBOUND_MESSAGES,
+        &format!("len={}", client.inbound_len()),
+    );
+    check(
+        "overflow/drop-counted",
+        client.inbound_dropped() == 1,
+        &format!("dropped={}", client.inbound_dropped()),
+    );
+    // Exactly 256 PUBACKs went out — one per STORED message, none for the
+    // dropped 257th. Packet id 1256 (0x04E8) is unique among the flooded
+    // ids, so its PUBACK chunk `40 02 04 e8` can only be the dropped one.
+    let acks = read_avail(&mut peer, 256 * 4, Duration::from_millis(800));
+    check(
+        "overflow/acked-only-stored",
+        acks.len() == 256 * 4,
+        &format!("ack-bytes={}", acks.len()),
+    );
+    let dropped_ack = hex("40 02 04 e8");
+    let saw_dropped = acks.windows(4).any(|w| w == dropped_ack);
+    check("overflow/no-ack-for-dropped", !saw_dropped, "PUBACK seen for dropped id 1256");
+}
+
+fn test_keepalive_serviced_in_long_slice() {
+    // Keepalive must be serviced DURING a long poll slice: with a silent
+    // peer and keepalive 1 s, a single poll(4 s) must send PINGREQ within
+    // the call (read windows are capped at 250 ms internally) and then
+    // report PingTimeout at the 1.5 * keepalive bound.
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(1); // keepalive 1 s
+    let start = Instant::now();
+    let r = client.poll(Duration::from_secs(4));
+    check(
+        "keepalive/long-slice-ping-timeout",
+        r == Err(MqttError::PingTimeout),
+        &format!("{:?}", r),
+    );
+    check(
+        "keepalive/long-slice-bounded",
+        start.elapsed() < Duration::from_secs(4),
+        &format!("elapsed {:?}", start.elapsed()),
+    );
+    let ping = read_avail(&mut peer, 2, Duration::from_millis(300));
+    check(
+        "keepalive/pingreq-on-wire",
+        ping == hex("c0 00"),
+        &format!("{:02x?}", ping),
     );
 }
 
@@ -845,8 +982,13 @@ fn main() {
     test_qos1_dup_redelivery();
     test_qos1_rejections();
     test_qos1_window_bounded();
+    test_packet_id_wrap_skips_outstanding();
     test_qos1_subscribe_wire();
     test_payload_opaque();
+    test_suback_missing_return_code();
+    test_await_ack_defers_unrelated_ack();
+    test_inbound_overflow_not_acked();
+    test_keepalive_serviced_in_long_slice();
 
     let failures = FAILURES.with(|f| f.get());
     if failures == 0 {

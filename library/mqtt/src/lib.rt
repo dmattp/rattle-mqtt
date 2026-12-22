@@ -192,6 +192,12 @@ pub struct MqttClient {
     inbound_dropped: usize,
     // --- pending acknowledgments ---
     pending: Vec<Pending>,
+    // Acknowledgment frames that arrived while the caller was waiting for
+    // a DIFFERENT packet id. They are held here instead of being consumed
+    // by the waiter (which would destroy their completion signal for the
+    // real await_ack(id)), and are processed by the next poll or by the
+    // await_ack whose id they carry.
+    deferred_acks: VecDeque<Frame>,
     next_packet_id: u16,
     // --- keepalive ---
     keepalive: Duration,
@@ -214,6 +220,7 @@ impl MqttClient {
             inbound: VecDeque::new(),
             inbound_dropped: 0,
             pending: Vec::new(),
+            deferred_acks: VecDeque::new(),
             next_packet_id: 1,
             keepalive: Duration::ZERO,
             last_outbound: None,
@@ -256,6 +263,7 @@ impl MqttClient {
         self.inbound.clear();
         self.inbound_dropped = 0;
         self.pending.clear();
+        self.deferred_acks.clear();
         self.next_packet_id = 1;
         self.keepalive = Duration::ZERO;
         self.last_outbound = None;
@@ -507,7 +515,10 @@ impl MqttClient {
 
     /// Poll for at most `slice`. Services keepalive deadlines, reads
     /// available packets (possibly several per read), queues inbound
-    /// messages and matches acknowledgments.
+    /// messages and matches acknowledgments. Each blocking read window
+    /// inside the call is capped at 250 ms, so keepalive deadlines are
+    /// serviced at least that often no matter how long the slice is; the
+    /// call still blocks up to the full slice.
     ///
     /// Returns `Ok(Poll::Idle)` when nothing arrived within `slice`;
     /// `Ok(Poll::Message)` when a message was delivered;
@@ -520,6 +531,12 @@ impl MqttClient {
             // 1. Service keepalive: outbound-driven.
             self.service_keepalive(deadline)?;
 
+            // 1b. Process acks deferred by an earlier await_ack waiting
+            // for a different packet id: their pending entries close here.
+            while let Some(frame) = self.deferred_acks.pop_front() {
+                self.handle_frame(frame)?;
+            }
+
             // 2. Deliver queued messages first.
             if let Some(msg) = self.inbound.pop_front() {
                 // (caller sees it via the next poll; we hand it over now)
@@ -527,12 +544,16 @@ impl MqttClient {
                 return Ok(Poll::Message);
             }
 
-            // 3. Read whatever is available, bounded by the slice.
+            // 3. Read whatever is available, bounded by the slice. Each
+            // blocking window is capped at MAX_READ_WINDOW so a long slice
+            // cannot delay keepalive servicing past the cap.
             let now = Instant::now();
             if now >= deadline {
                 return Ok(Poll::Idle);
             }
             let left = deadline - now;
+            let cap = Duration::from_millis(MAX_READ_WINDOW_MS);
+            let left = if left > cap { cap } else { left };
             match self.read_packet(left) {
                 Ok(Some(frame)) => {
                     self.handle_frame(frame)?;
@@ -543,8 +564,13 @@ impl MqttClient {
                 }
                 Ok(None) => return Err(MqttError::Disconnected),
                 Err(MqttError::Timeout) => {
-                    // Slice expired while reading; report idle unless a
-                    // ping is outstanding past its bound.
+                    // A read window expired with nothing to read. If the
+                    // slice still has time left, loop (keeping keepalive
+                    // and deferred-ack processing current); only at slice
+                    // expiry do we report, preserving the pre-cap contract.
+                    if Instant::now() < deadline {
+                        continue;
+                    }
                     if self.ping_outstanding.is_some() {
                         return Err(MqttError::Timeout);
                     }
@@ -568,6 +594,13 @@ impl MqttClient {
             }
             // Drain one read window.
             let left = deadline - start.elapsed();
+            // A deferred ack may be the one we are waiting for: process
+            // it before reading the stream again.
+            if let Some(pos) = self.deferred_acks.iter().position(|f| ack_frame_id(f) == Some(packet_id)) {
+                let frame = self.deferred_acks.remove(pos).expect("position checked");
+                self.handle_frame(frame)?;
+                return Ok(true);
+            }
             match self.read_packet(left) {
                 Ok(Some(frame)) => {
                     // Check whether this frame is the acknowledgment we
@@ -576,11 +609,18 @@ impl MqttClient {
                     // SUBACK/UNSUBACK close subscribe/unsubscribe.
                     let is_match = match frame.kind {
                         packet_type::SUBACK | packet_type::UNSUBACK | packet_type::PUBACK => {
-                            frame.payload.len() >= 2
-                                && u16::from_be_bytes([frame.payload[0], frame.payload[1]]) == packet_id
+                            ack_frame_id(&frame) == Some(packet_id)
                         }
                         _ => false,
                     };
+                    // An ack for a DIFFERENT packet id must not be
+                    // consumed here: that would destroy the completion
+                    // signal the real await_ack(id) needs. Defer it; poll
+                    // (or the await_ack whose id it carries) processes it.
+                    if !is_match && matches!(frame.kind, packet_type::SUBACK | packet_type::UNSUBACK | packet_type::PUBACK) {
+                        self.deferred_acks.push_back(frame);
+                        continue;
+                    }
                     self.handle_frame(frame)?;
                     if is_match {
                         return Ok(true);
@@ -617,9 +657,16 @@ impl MqttClient {
     }
 
     fn take_packet_id(&mut self) -> u16 {
-        let id = self.next_packet_id;
-        self.next_packet_id = if self.next_packet_id == u16::MAX { 1 } else { self.next_packet_id + 1 };
-        id
+        // Never hand out an identifier that is still outstanding: after a
+        // wrap, a reused in-flight id would let a stale ack close the wrong
+        // request. Pending entries are few (bounded in-flight window plus
+        // subscription requests), so the skip scan is short.
+        let mut candidate = self.next_packet_id;
+        while self.pending.iter().any(|p| p.packet_id == candidate) {
+            candidate = if candidate == u16::MAX { 1 } else { candidate + 1 };
+        }
+        self.next_packet_id = if candidate == u16::MAX { 1 } else { candidate + 1 };
+        candidate
     }
 
     fn pending_match(&mut self, packet_id: u16) -> Option<Pending> {
@@ -849,19 +896,11 @@ impl MqttClient {
                 let mut payload = vec![0u8; frame.payload.len() - idx];
                 payload.copy_from_slice(&frame.payload[idx..]);
                 let retain = frame.flags & 0x01 != 0;
-                if qos == 1 {
-                    // Acknowledge the inbound QoS 1 message BEFORE the queue
-                    // bound check so the broker stops redelivering even when
-                    // the message is dropped below (counted as an overflow).
-                    let mut ack = Vec::new();
-                    ack.push(packet_type::PUBACK << 4);
-                    ack.push(2);
-                    push_u16(&mut ack, packet_id);
-                    self.send_raw(&ack)?;
-                }
-                // Duplicate delivery (DUP-flagged redelivery): delivered to
-                // the caller as received. MQTT 3.1.1 QoS 1 is at-least-once;
-                // deduplication is the application's choice, not the client's.
+                // Capacity is checked BEFORE the PUBACK: a message that is
+                // dropped must NOT be acknowledged, or the broker would stop
+                // redelivering it and the at-least-once guarantee would
+                // break (acked-then-dropped). On overflow we count the drop
+                // and report; the broker's redelivery is the recovery path.
                 if self.inbound.len() >= MAX_INBOUND_MESSAGES {
                     self.inbound_dropped += 1;
                     return Err(MqttError::InboundOverflow);
@@ -872,6 +911,18 @@ impl MqttClient {
                     retain,
                     qos,
                 });
+                if qos == 1 {
+                    // The message is durably queued before the ack goes out,
+                    // so PUBACK always means "stored, not dropped".
+                    let mut ack = Vec::new();
+                    ack.push(packet_type::PUBACK << 4);
+                    ack.push(2);
+                    push_u16(&mut ack, packet_id);
+                    self.send_raw(&ack)?;
+                }
+                // Duplicate delivery (DUP-flagged redelivery): delivered to
+                // the caller as received. MQTT 3.1.1 QoS 1 is at-least-once;
+                // deduplication is the application's choice, not the client's.
                 Ok(())
             }
             packet_type::PUBACK => {
@@ -888,8 +939,12 @@ impl MqttClient {
                 }
             }
             packet_type::SUBACK => {
-                if frame.payload.len() < 2 {
-                    return Err(MqttError::Malformed("SUBACK too short"));
+                // MQTT 3.1.1 section 3.9.3: variable header is the packet
+                // identifier followed by AT LEAST ONE return code, so a
+                // payload shorter than 3 bytes is malformed — and reading
+                // payload[2] at length exactly 2 would be out of bounds.
+                if frame.payload.len() < 3 {
+                    return Err(MqttError::Malformed("SUBACK missing return code"));
                 }
                 let packet_id = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
                 match self.pending_match(packet_id) {
@@ -938,6 +993,12 @@ impl MqttClient {
 
 const READ_CHUNK: usize = 4096;
 
+/// Upper bound on one blocking read window inside `poll`, in milliseconds,
+/// so keepalive deadlines are serviced at least this often regardless of
+/// the caller's slice length. `poll` still blocks up to its full slice:
+/// expired windows simply loop back through the keepalive check.
+const MAX_READ_WINDOW_MS: u64 = 250;
+
 impl MqttClient {
     /// TEST-ONLY: inject an already-established stream (used by the
     /// codec test harness with a fake peer). Not part of the public
@@ -955,6 +1016,23 @@ impl MqttClient {
         self.keepalive = Duration::from_secs(keepalive_secs as u64);
         self.last_outbound = Some(Instant::now());
         self.ping_outstanding = None;
+    }
+
+    /// TEST-ONLY: position the packet-identifier allocator (used to test
+    /// that a wrapped id still outstanding is skipped, not reused).
+    #[doc(hidden)]
+    pub fn harness_set_next_packet_id(&mut self, id: u16) {
+        self.next_packet_id = id;
+    }
+}
+
+/// The packet identifier carried by an ack frame (SUBACK/UNSUBACK/
+/// PUBACK variable header), or `None` when too short to decode.
+fn ack_frame_id(frame: &Frame) -> Option<u16> {
+    if frame.payload.len() < 2 {
+        None
+    } else {
+        Some(u16::from_be_bytes([frame.payload[0], frame.payload[1]]))
     }
 }
 
