@@ -51,6 +51,34 @@ bazel build //examples/...               # the example apps
 bazel run  //tests/codec:codec_tests     # codec unit suite
 ```
 
+## Install as a package
+
+The library is published as the `mqtt` package (v0.1.0) with the Open Rattle
+package index. In a consumer Bazel module, add the archive by URL (or by
+name once index-based `add` is available):
+
+```bash
+cargo rattle add https://github.com/dmattp/rattle-mqtt/releases/download/v0.1.0/mqtt-0.1.0.zip
+```
+
+That writes the `{version, url, sha256}` entry into your `Rattle.json` (the
+lock file; the build checks the hash at fetch time). Then wire the package
+into `MODULE.bazel` and depend on its crate `@mqtt//mqtt`:
+
+```python
+crates = use_extension("@rattle//bazel:crates.bzl", "crates")
+crates.from_file(file = "//:Rattle.json")
+use_repo(crates, "mqtt")
+
+rattle_binary(
+    name = "program",
+    deps = ["@mqtt//mqtt", "@rattle//library/std"],
+)
+```
+
+The package contains `src/lib.rt` and `Rattle.json` only — no build files,
+no local paths, no secrets.
+
 ## Integration tests
 
 `./test.sh` (or `./rerun-test.sh`) builds the library and examples, starts a
@@ -106,9 +134,12 @@ MQTT 3.1.1 over native TCP, clean session only:
   matching PUBACK before queue-bound admission, DUP-flagged redeliveries
   delivered as received (at-least-once). The examples accept `--qos 0|1` and
   reject QoS > 1 client-side; nothing is silently downgraded.
-- Topic/filter validation (`+`, `#`, `$`-topic rules), bounded inbound queue
-  with drop counter, bounded remaining-length decoding (rejects > 4-byte and
-  over-cap lengths)
+- Topic/filter validation (`+`, `#`, `$`-topic rules), bounded remaining-length
+  decoding (rejects > 4-byte and over-cap lengths)
+- Bounded inbound queue: at most 256 buffered messages
+  (`MAX_INBOUND_MESSAGES`); a message that does not fit is dropped, counted
+  (`inbound_dropped`), and reported as `InboundOverflow` — dropped messages
+  are never PUBACKed, so the broker's redelivery preserves at-least-once
 
 ## Verification status: tested vs. formally verified
 
@@ -120,11 +151,8 @@ here is formally verified. All claims above rest on two test suites:
 1. **Codec unit suite** (`bazel run //tests/codec:codec_tests`) — fixed wire
    vectors, byte-at-a-time feeding, length-boundary tests, and a fake-peer
    harness covering truncated frames, bad flags, oversized lengths, refused
-   CONNACK, mismatched acks, and QoS 1 flows. Current status: **65 pass,
-   8 fail**. The 8 failures cluster in fake-peer edge families
-   (Disconnected-vs-specific-error semantics and one payload-EOF family);
-   root cause not yet isolated. These document real behavior gaps, not
-   flakiness.
+   CONNACK, mismatched acks, PUBLISH-before-SUBACK, missing PINGRESP, and
+   QoS 1 flows. Current status: **88/88 pass**.
 2. **Integration suite** (`./test.sh`) against Mosquitto 2.0.18 — current
    status: **10/10 pass**:
    - native publish (binary-safe, byte-exact vs. fixtures; empty payload)
@@ -148,7 +176,6 @@ here is formally verified. All claims above rest on two test suites:
   the codec level (DUP-flagged PUBLISH re-ACKed and delivered as received);
   inducing a real broker redelivery would require a faulty client and was
   not done in integration tests.
-- **8 failing codec cases** (see Verification status above).
 - Single-threaded, blocking-socket client; no automatic reconnect (callers
   reconnect explicitly — that is what the recovery case exercises).
 - No formal verification (see above).
