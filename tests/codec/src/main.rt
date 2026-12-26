@@ -12,7 +12,7 @@
 
 #![dialect(Rust)]
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,8 +21,8 @@ extern crate mqtt;
 
 use mqtt::{
     decode_remaining_length, encode_connect, push_mqtt_string, validate_filter,
-    validate_publish_topic, MqttClient, MqttError, Poll, MAX_INBOUND_MESSAGES,
-    MAX_PACKET_BYTES,
+    validate_mqtt_bytes, validate_mqtt_string, validate_publish_topic, MqttClient, MqttError,
+    Poll, MAX_INBOUND_MESSAGES, MAX_PACKET_BYTES,
 };
 
 use std::cell::Cell;
@@ -977,8 +977,212 @@ fn test_keepalive_serviced_in_long_slice() {
     );
 }
 
+// ---------------------------------------------------------------------
+// MQTT string length bound: the wire prefix is two bytes, so an encoded
+// MQTT string is at most 65,535 bytes (MQTT 3.1.1 §1.5.3). Oversized
+// strings must be rejected BEFORE the u16 length cast can truncate.
+// Publish payloads are binary and NOT subject to this bound.
+// ---------------------------------------------------------------------
+
+fn repeat_str(unit: &str, count: usize, tail: &str) -> String {
+    let mut s = String::with_capacity(unit.len() * count + tail.len());
+    for _ in 0..count {
+        s.push_str(unit);
+    }
+    s.push_str(tail);
+    s
+}
+
+fn is_malformed<T>(r: Result<T, MqttError>) -> bool {
+    matches!(r, Err(MqttError::Malformed(_)))
+}
+
+fn test_mqtt_string_length_bound() {
+    // Exactly 65,535 bytes is the wire maximum: accepted.
+    let max_ascii = repeat_str("a", 65_535, "");
+    let v = validate_mqtt_string(&max_ascii);
+    let vlen = v.map(|b| b.len());
+    check("string/max-ascii-ok", vlen == Ok(65_535), &format!("{:?}", vlen));
+    // The encoded prefix for a 65,535-byte string is FF FF.
+    let mut out = Vec::new();
+    if let Ok(bytes) = validate_mqtt_string(&max_ascii) {
+        out.push(0x00);
+        out.push(0x01); // sentinel so the prefix is at a fixed offset
+        push_mqtt_string(&mut out, &bytes);
+    }
+    check(
+        "string/max-prefix",
+        out.get(2) == Some(&0xFF) && out.get(3) == Some(&0xFF) && out.len() == 2 + 65_535 + 2,
+        &format!("prefix={:02x?} len={}", out.get(0..4).unwrap_or(&[]), out.len()),
+    );
+
+    // 65,536 bytes: rejected, never truncated into a wrong prefix.
+    let over_ascii = repeat_str("a", 65_536, "");
+    check(
+        "string/over-ascii-rejected",
+        is_malformed(validate_mqtt_string(&over_ascii)),
+        &format!("{:?}", validate_mqtt_string(&over_ascii).map(|b| b.len())),
+    );
+
+    // Multibyte boundary: U+00E9 x 32,767 = 65,534 bytes; +1 ASCII =
+    // 65,535 (valid); +2 ASCII = 65,536 (invalid).
+    let mb_ok = repeat_str("\u{e9}", 32_767, "a");
+    check(
+        "string/max-multibyte-ok",
+        validate_mqtt_string(&mb_ok).map(|b| b.len()) == Ok(65_535),
+        &format!("{:?}", validate_mqtt_string(&mb_ok).map(|b| b.len())),
+    );
+    let mb_over = repeat_str("\u{e9}", 32_767, "ab");
+    check(
+        "string/over-multibyte-rejected",
+        is_malformed(validate_mqtt_string(&mb_over)),
+        &format!("{:?}", validate_mqtt_string(&mb_over).map(|b| b.len())),
+    );
+
+    // Raw-byte boundary (used on the decode path) enforces the same bound.
+    let over_bytes = vec![b'a'; 65_536];
+    check(
+        "string/bytes-over-rejected",
+        is_malformed(validate_mqtt_bytes(&over_bytes)),
+        &format!("{:?}", validate_mqtt_bytes(&over_bytes).map(|b| b.len())),
+    );
+
+    // encode_connect validates the client id before building any packet.
+    let mut pkt = Vec::new();
+    let r = encode_connect(&mut pkt, &over_ascii, 30, true);
+    let detail = format!("{:?} pkt={}", r.is_err(), pkt.len());
+    check(
+        "string/connect-client-id-over-rejected",
+        is_malformed(r) && pkt.is_empty(),
+        &detail,
+    );
+    let mut pkt2 = Vec::new();
+    check(
+        "string/connect-client-id-max-ok",
+        encode_connect(&mut pkt2, &max_ascii, 30, true).is_ok() && !pkt2.is_empty(),
+        "encode_connect rejected a 65,535-byte client id",
+    );
+
+    // subscribe()/publish() reject oversized filters/topics BEFORE any
+    // packet byte reaches the socket.
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
+    let big_filter = repeat_str("a", 65_534, "/+"); // 65,536 bytes, valid wildcard placement
+    let r = client.subscribe(&big_filter, 0);
+    let detail = format!("{:?}", r);
+    check("string/subscribe-over-rejected", is_malformed(r.map(|_| ())), &detail);
+    let quiet = read_avail(&mut peer, 1, Duration::from_millis(150));
+    check(
+        "string/subscribe-no-wire-bytes",
+        quiet.is_empty(),
+        &format!("{:02x?}", quiet),
+    );
+    let big_topic = repeat_str("a", 65_536, "");
+    let r = client.publish(&big_topic, b"x", false);
+    let detail = format!("{:?}", r);
+    check("string/publish-over-rejected", is_malformed(r.map(|_| ())), &detail);
+    let quiet = read_avail(&mut peer, 1, Duration::from_millis(150));
+    check(
+        "string/publish-no-wire-bytes",
+        quiet.is_empty(),
+        &format!("{:02x?}", quiet),
+    );
+
+    // Payloads stay binary: a 100,000-byte payload is legal (no string
+    // length bound on the payload).
+    let big_payload = vec![0xA5u8; 100_000];
+    let r = client.publish("t", &big_payload, false);
+    check("string/publish-big-payload-ok", r == Ok(()), &format!("{:?}", r));
+    let got = read_avail(&mut peer, 7 + big_payload.len(), Duration::from_secs(2));
+    // 30 <A3 8D 06> 00 01 74 <payload...>
+    let mut expected = hex("30 a3 8d 06 00 01 74");
+    expected.extend_from_slice(&big_payload);
+    check(
+        "string/publish-big-payload-bytes",
+        got == expected,
+        &format!("got {} bytes, expected {}", got.len(), expected.len()),
+    );
+}
+
+// ---------------------------------------------------------------------
+// Strict UTF-8 at the raw-byte decoder boundary (validate_mqtt_bytes
+// feeds the same validator the decoder uses), so a host string
+// constructor cannot mask defects. MQTT 3.1.1 §1.5.3 mandates the
+// shortest valid form: overlong encodings, surrogates and values above
+// U+10FFFF are rejected.
+// ---------------------------------------------------------------------
+
+fn test_utf8_strict_bytes() {
+    // Invalid sequences: every one must be rejected.
+    let bad: [(&str, &str); 20] = [
+        ("c0 80", "overlong two-byte (U+0000)"),
+        ("c1 bf", "overlong two-byte (max)"),
+        ("e0 80 80", "overlong three-byte (U+0000)"),
+        ("e0 9f bf", "overlong three-byte (max, U+07FF)"),
+        ("f0 80 80 80", "overlong four-byte (U+0000)"),
+        ("f0 8f bf bf", "overlong four-byte (max, U+FFFF)"),
+        ("ed a0 80", "surrogate U+D800"),
+        ("ed bf bf", "surrogate U+DFFF"),
+        ("f4 90 80 80", "above U+10FFFF"),
+        ("f5 80 80 80", "above U+10FFFF (lead F5)"),
+        ("f7 bf bf bf", "above U+10FFFF (lead F7)"),
+        ("f8 80 80 80 80", "invalid lead byte F8"),
+        ("fe", "invalid lead byte FE"),
+        ("ff", "invalid lead byte FF"),
+        ("80", "stray continuation byte"),
+        ("c3", "truncated two-byte"),
+        ("e2 82", "truncated three-byte"),
+        ("e2 28", "invalid continuation after E2"),
+        ("f0 90 80", "truncated four-byte"),
+        ("f0 90 80 20", "invalid continuation in four-byte"),
+    ];
+    for &(bytes, why) in bad.iter() {
+        let r = validate_mqtt_bytes(&hex(bytes));
+        let detail = format!("unexpected Ok for {}", bytes);
+        check(&format!("utf8/reject-{}", why), is_malformed(r), &detail);
+    }
+
+    // Valid shortest-form lower/upper boundaries: every one must pass.
+    let good: [&str; 8] = [
+        "c2 80",     // U+0080, two-byte minimum
+        "df bf",     // U+07FF, two-byte maximum
+        "e0 a0 80",  // U+0800, three-byte minimum
+        "ed 9f bf",  // U+CFFF, just below the surrogate range
+        "ef bf bf",  // U+FFFF, three-byte maximum
+        "f0 90 80 80", // U+10000, four-byte minimum
+        "f0 9f bf bf", // U+1FFFF, four-byte interior
+        "f4 8f bf bf", // U+10FFFF, four-byte maximum
+    ];
+    for bytes in good.iter() {
+        let r = validate_mqtt_bytes(&hex(bytes));
+        check(
+            &format!("utf8/accept-{}", bytes),
+            r.is_ok(),
+            &format!("{:?} for {}", r.map(|b| b.len()), bytes),
+        );
+    }
+
+    // MQTT-specific rules are separate from UTF-8 validity. §1.5.3 does
+    // NOT mandate rejecting U+0000 inside MQTT strings (brokers may treat
+    // NUL as a topic terminator — that is broker behaviour, not a codec
+    // rule), and an empty client id is legal with clean session. The
+    // codec accepts both.
+    check(
+        "utf8/nul-allowed",
+        validate_mqtt_string("\u{0}").is_ok(),
+        "NUL rejected but §1.5.3 does not mandate it",
+    );
+    check(
+        "utf8/empty-ok",
+        validate_mqtt_string("").map(|b| b.len()) == Ok(0),
+        "empty string rejected at codec level",
+    );
+}
+
 fn main() {
     // Run all tests; failures are counted in FAILURES via check().
+    test_mqtt_string_length_bound();
+    test_utf8_strict_bytes();
     test_fixed_vector();
     test_byte_at_a_time();
     test_concatenated_pingresp();

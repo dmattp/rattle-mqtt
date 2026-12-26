@@ -1103,7 +1103,15 @@ pub fn decode_remaining_length(bytes: &[u8]) -> Result<(usize, usize), MqttError
     Ok((value, idx))
 }
 
+/// The largest byte length an MQTT string can carry: the wire prefix is
+/// two bytes (MQTT 3.1.1 section 1.5.3). Encoded strings longer than
+/// this must be rejected before [`push_mqtt_string`] casts to `u16`.
+pub const MAX_MQTT_STRING_BYTES: usize = 65_535;
+
 /// Push an MQTT string (two-byte big-endian count + UTF-8 bytes).
+/// Precondition: `bytes.len() <= MAX_MQTT_STRING_BYTES` — callers must
+/// validate first ([`validate_mqtt_string`] / [`validate_mqtt_bytes`]);
+/// a longer slice would truncate the length prefix.
 pub fn push_mqtt_string(out: &mut Vec<u8>, bytes: &[u8]) {
     let n = bytes.len() as u16;
     out.push((n >> 8) as u8);
@@ -1146,17 +1154,24 @@ pub fn encode_connect(
 // validation helpers (pure, testable)
 // ----------------------------------------------------------------------
 
-/// Validate an MQTT string's UTF-8 per the mandatory restrictions
-/// (section 1.5.3): no surrogates (U+D800..U+DFFF), no overlong forms,
-/// no code points above U+10FFFF. Returns the bytes.
+/// Validate an MQTT string per the mandatory restrictions (section
+/// 1.5.3): encoded length at most [`MAX_MQTT_STRING_BYTES`], no
+/// surrogates (U+D800..U+DFFF), no overlong forms, no code points
+/// above U+10FFFF. Returns the bytes.
 pub fn validate_mqtt_string(s: &str) -> Result<Vec<u8>, MqttError> {
     let bytes = s.as_bytes();
-    validate_utf8_strict(bytes)?;
-    Ok(bytes.to_vec())
+    validate_mqtt_bytes(bytes)
 }
 
-/// Validate raw bytes as an MQTT topic/filter string.
+/// Validate raw bytes as an MQTT string (topic/filter/client id on the
+/// wire, or an incoming topic while decoding): length bound plus strict
+/// UTF-8. This is the decoder-boundary validator.
 pub fn validate_mqtt_bytes(bytes: &[u8]) -> Result<Vec<u8>, MqttError> {
+    if bytes.len() > MAX_MQTT_STRING_BYTES {
+        return Err(MqttError::Malformed(
+            "MQTT string longer than 65535 bytes",
+        ));
+    }
     validate_utf8_strict(bytes)?;
     Ok(bytes.to_vec())
 }
@@ -1174,22 +1189,16 @@ fn validate_utf8_strict(bytes: &[u8]) -> Result<(), MqttError> {
         if b & 0xE0 == 0xC0 {
             extra = 1;
             cp = (b & 0x1F) as u32;
-            if cp < 2 {
-                return Err(MqttError::Malformed("overlong UTF-8"));
-            }
         } else if b & 0xF0 == 0xE0 {
             extra = 2;
             cp = (b & 0x0F) as u32;
         } else if b & 0xF8 == 0xF0 {
             extra = 3;
             cp = (b & 0x07) as u32;
-            if cp > 0x10 {
-                return Err(MqttError::Malformed("UTF-8 above U+10FFFF"));
-            }
         } else {
             return Err(MqttError::Malformed("invalid UTF-8 lead byte"));
         }
-        if i + extra >= bytes.len() + 0 && i + extra > bytes.len() - 1 {
+        if i + extra >= bytes.len() {
             return Err(MqttError::Malformed("truncated UTF-8"));
         }
         let mut k = 1usize;
@@ -1200,6 +1209,20 @@ fn validate_utf8_strict(bytes: &[u8]) -> Result<(), MqttError> {
             }
             cp = cp << 6 | (c & 0x3F) as u32;
             k += 1;
+        }
+        // Shortest-form requirement (section 1.5.3): reject every
+        // overlong encoding, judged on the full code point. The lead
+        // nibble alone does not decide it — e.g. E0 A0 80 (U+0800) is
+        // the valid three-byte minimum, while E0 80 80 is overlong.
+        let min_cp: u32 = if extra == 1 {
+            0x80
+        } else if extra == 2 {
+            0x800
+        } else {
+            0x10000
+        };
+        if cp < min_cp {
+            return Err(MqttError::Malformed("overlong UTF-8"));
         }
         if (0xD800..=0xDFFF).contains(&cp) {
             return Err(MqttError::Malformed("UTF-16 surrogate in MQTT string"));
