@@ -179,16 +179,18 @@ MQTT 3.1.1 over native TCP, clean session only:
 
 ## Verification status: tested vs. formally verified
 
-**Everything in this library is verified by testing only.** Rattle supports
-end-to-end mechanical proofs (contracts in `requires`/`ensures`, proofs in
-AnTT), but this library ships **no proofs and no contracts**: no property
-here is formally verified. All claims above rest on two test suites:
+This library uses `#![dialect(Rust)]`. Under this dialect Rattle proves the
+code is memory-safe, while arithmetic overflow and out-of-bounds indexing
+can still cause panics. MQTT protocol correctness has not been formally
+verified: the library ships **no proofs and no contracts** (no
+`requires`/`ensures`, no AnTT proofs), so every functional claim above
+rests on testing alone, across two test suites:
 
 1. **Codec unit suite** (`bazel run //tests/codec:codec_tests`) — fixed wire
    vectors, byte-at-a-time feeding, length-boundary tests, and a fake-peer
    harness covering truncated frames, bad flags, oversized lengths, refused
    CONNACK, mismatched acks, PUBLISH-before-SUBACK, missing PINGRESP, and
-   QoS 1 flows. Current status: **88/88 pass**.
+   QoS 1 flows. Current status: **143/143 pass**.
 2. **Integration suite** (`./test.sh`) against Mosquitto 2.0.18 — current
    status: **10/10 pass**:
    - native publish (binary-safe, byte-exact vs. fixtures; empty payload)
