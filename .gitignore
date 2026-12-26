@@ -3,3 +3,4 @@ bazel-*
 MODULE.bazel.lock
 tests/integration/runs/
 .toolchain/
+.rat/

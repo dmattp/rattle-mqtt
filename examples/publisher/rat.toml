@@ -1,0 +1,8 @@
+[package]
+name = "mqtt_publisher"
+version = "0.1.0"
+description = "Example MQTT publisher app for the mqtt library"
+license = "Apache-2.0"
+
+[dependencies]
+mqtt = "0.1.0"

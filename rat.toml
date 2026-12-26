@@ -1,0 +1,16 @@
+# rat workspace (the den / rat 0.2.0+ packaging; the Bazel build remains the
+# primary one). Members map one-to-one onto the Bazel packages:
+#   library/mqtt        -> //library/mqtt:mqtt        (rattle_library)
+#   examples/publisher  -> //examples/publisher:publisher
+#   examples/subscriber -> //examples/subscriber:subscriber
+#   tests/codec         -> //tests/codec:codec_tests
+#   tests/dbgconn       -> //tests/dbgconn:dbgconn
+
+[workspace]
+members = [
+    "library/mqtt",
+    "examples/publisher",
+    "examples/subscriber",
+    "tests/codec",
+    "tests/dbgconn",
+]

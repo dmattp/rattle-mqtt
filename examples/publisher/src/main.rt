@@ -10,7 +10,6 @@
 //! is rejected. --burst N publishes a numbered QoS 0 burst on one connection.
 //! Diagnostics go to stderr; exit code 0 on success.
 
-#![never_panics]
 #![dialect(Rust)]
 
 use std::env;
@@ -71,7 +70,6 @@ fn read_file_bytes(path: &str) -> Result<Vec<u8>, MqttError> {
     }
 }
 
-#[never_panics]
 fn main() -> u8 {
     let mut args = env::args();
     let _program = args.next_bytes();

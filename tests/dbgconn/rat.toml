@@ -1,0 +1,8 @@
+[package]
+name = "mqtt_dbgconn"
+version = "0.1.0"
+description = "Small connection-debug helper for the mqtt library"
+license = "Apache-2.0"
+
+[dependencies]
+mqtt = "0.1.0"

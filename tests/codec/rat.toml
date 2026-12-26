@@ -1,0 +1,8 @@
+[package]
+name = "mqtt_codec_tests"
+version = "0.1.0"
+description = "Codec unit suite for the mqtt library: wire vectors, byte-boundary splits, bounds, fake-peer harness"
+license = "Apache-2.0"
+
+[dependencies]
+mqtt = "0.1.0"

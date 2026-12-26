@@ -1,0 +1,44 @@
+# rat writes this file. Commit it, and don't edit it.
+format = 1
+rattle = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+inputs = "846594932227eb37a7c2a96f3d1f6a6d"
+members = ["mqtt_publisher", "mqtt_subscriber", "mqtt", "mqtt_codec_tests", "mqtt_dbgconn"]
+
+[[package]]
+name = "mqtt"
+version = "0.1.0"
+source = "path:library/mqtt"
+root = "src/lib.rt"
+caps = ["io"]
+
+[[package]]
+name = "mqtt_codec_tests"
+version = "0.1.0"
+source = "path:tests/codec"
+root = "src/main.rt"
+dependencies = ["mqtt"]
+caps = ["io", "foreign"]
+
+[[package]]
+name = "mqtt_dbgconn"
+version = "0.1.0"
+source = "path:tests/dbgconn"
+root = "src/main.rt"
+dependencies = ["mqtt"]
+caps = ["io"]
+
+[[package]]
+name = "mqtt_publisher"
+version = "0.1.0"
+source = "path:examples/publisher"
+root = "src/main.rt"
+dependencies = ["mqtt"]
+caps = ["io"]
+
+[[package]]
+name = "mqtt_subscriber"
+version = "0.1.0"
+source = "path:examples/subscriber"
+root = "src/main.rt"
+dependencies = ["mqtt"]
+caps = ["io"]

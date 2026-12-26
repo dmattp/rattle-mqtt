@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2026 Matt Placek
-#![never_panics]
 #![dialect(Rust)]
 
 use std::io;
@@ -14,7 +13,6 @@ fn emit(msg: &str) {
     let _ = io::write(ERROR, b"\n");
 }
 
-#[never_panics]
 fn main() -> u8 {
     emit("start");
     let mut client = MqttClient::new();

@@ -16,6 +16,8 @@ Licensed under Apache-2.0. Copyright 2026 Matt Placek.
 - `test.sh` — one-command integration suite (spawns its own broker)
 - `rerun-codec.sh`, `rerun-test.sh` — one-command reruns of the two suites
 - `scripts/fetch-toolchain.sh` — pins and fetches the Rattle toolchain
+- `rat.toml` (+ per-package `rat.toml`, `rat.lock`) — [rat](https://github.com/querygraph/rat)
+  workspace manifests for the den packaging; the Bazel build remains primary
 - `tests/integration/runs/` — per-run logs and failing fixtures (gitignored)
 
 ## Reproducible build
@@ -50,6 +52,15 @@ bazel build //library/mqtt:mqtt          # the library
 bazel build //examples/...               # the example apps
 bazel run  //tests/codec:codec_tests     # codec unit suite
 ```
+
+The repository is also a [rat](https://github.com/querygraph/rat) workspace
+(see the `rat.toml` files). With rat 0.3.0 and Docker, `rat prove` checks the
+theorems of all five packages against Rattle
+`3237c1496bb7566637d2bacf51c67d8c984d4e56` — the same pin the Bazel build
+uses — and all five pass. The Bazel example and debug-helper targets remain
+`proved = False` (unchanged): Bazel's proved builds also demand a
+whole-program verdict, which those IO programs do not carry, while `rat
+prove` checks theorems only.
 
 ## Install as a package
 

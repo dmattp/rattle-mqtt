@@ -11,7 +11,6 @@
 //! --count 0), servicing keepalive. Diagnostics go to stderr.
 //! Exit code 0 on success.
 
-#![never_panics]
 #![dialect(Rust)]
 
 use std::env;
@@ -54,7 +53,6 @@ fn emit_message(topic: &[u8], payload: &[u8]) {
     let _ = write_all_fd(OUTPUT, b"\n");
 }
 
-#[never_panics]
 fn main() -> u8 {
     let mut args = env::args();
     let _program = args.next_bytes();
