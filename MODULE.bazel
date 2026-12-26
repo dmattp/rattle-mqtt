@@ -5,13 +5,13 @@
 # used from a consumer as `@rattle_mqtt//library/mqtt:mqtt`.
 module(
     name = "rattle_mqtt",
-    version = "0.1.0",
+    version = "0.1.1",
 )
 
 # The Rattle toolchain (github.com/anthropics/rattle) is in no registry, so
 # this names no version. Overrides only count in the ROOT module, so every
 # consumer must resolve Rattle itself. In your MODULE.bazel, beside
-# `bazel_dep(name = "rattle_mqtt", version = "0.1.0")`:
+# `bazel_dep(name = "rattle_mqtt", version = "0.1.1")`:
 #
 #     bazel_dep(name = "rattle")
 #     local_path_override(
