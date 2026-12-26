@@ -53,9 +53,10 @@ bazel run  //tests/codec:codec_tests     # codec unit suite
 
 ## Install as a package
 
-The library is published as the `mqtt` package (v0.1.0) with the Open Rattle
-package index. In a consumer Bazel module, add the archive by URL (or by
-name once index-based `add` is available):
+The library is published as the `mqtt` package (v0.1.0) as a release archive.
+A listing in the Open Rattle package index has been proposed
+([openrattleorg/crates-index#3](https://github.com/openrattleorg/crates-index/pull/3))
+but is not merged yet, so install from the archive URL:
 
 ```bash
 cargo rattle add https://github.com/dmattp/rattle-mqtt/releases/download/v0.1.0/mqtt-0.1.0.zip
@@ -78,6 +79,30 @@ rattle_binary(
 
 The package contains `src/lib.rt` and `Rattle.json` only — no build files,
 no local paths, no secrets.
+
+As a Bazel module, the library is also published as `rattle_mqtt` (version
+`0.1.0`, matching the `v0.1.0` tag). Once a registry lists it, a consumer can
+depend on it by name; until then, use a `local_path_override` or
+`archive_override` of this repository and resolve the Rattle toolchain in the
+root module (overrides in dependencies are not applied):
+
+```python
+# MODULE.bazel
+bazel_dep(name = "rattle_mqtt")
+bazel_dep(name = "rattle")
+local_path_override(module_name = "rattle_mqtt", path = "/path/to/rattle-mqtt")
+local_path_override(module_name = "rattle", path = "/path/to/rattle/rattle")
+```
+
+```python
+# BUILD.bazel
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "program",
+    deps = ["@rattle_mqtt//library/mqtt:mqtt", "@rattle//library/std"],
+)
+```
 
 ## Integration tests
 
