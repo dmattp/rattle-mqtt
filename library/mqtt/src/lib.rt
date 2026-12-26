@@ -128,7 +128,8 @@ pub enum MqttError {
     Timeout,
     /// The packet on the wire is malformed or violates the protocol.
     Malformed(&'static str),
-    /// A packet exceeded `MAX_PACKET_BYTES`.
+    /// A packet exceeded `MAX_PACKET_BYTES`, or its Remaining Length
+    /// exceeded the four-byte wire capacity ([`MAX_REMAINING_LENGTH`]).
     PacketTooLarge,
     /// The inbound queue is full; messages were dropped.
     InboundOverflow,
@@ -483,7 +484,7 @@ impl MqttClient {
         let topic = validate_mqtt_string(filter)?;
         push_mqtt_string(&mut body, &topic);
         body.push(qos); // requested QoS (0 or 1); the broker may grant lower
-        encode_remaining_length(&mut out, body.len());
+        encode_remaining_length(&mut out, body.len())?;
         out.extend_from_slice(&body);
         self.send_raw(&out)?;
         self.pending.push(Pending {
@@ -505,7 +506,7 @@ impl MqttClient {
         push_u16(&mut body, packet_id);
         let topic = validate_mqtt_string(filter)?;
         push_mqtt_string(&mut body, &topic);
-        encode_remaining_length(&mut out, body.len());
+        encode_remaining_length(&mut out, body.len())?;
         out.extend_from_slice(&body);
         self.send_raw(&out)?;
         self.pending.push(Pending {
@@ -531,7 +532,7 @@ impl MqttClient {
         push_mqtt_string(&mut body, &t);
         // QoS 0: no packet identifier.
         body.extend_from_slice(payload);
-        encode_remaining_length(&mut out, body.len());
+        encode_remaining_length(&mut out, body.len())?;
         out.extend_from_slice(&body);
         self.send_raw(&out)
     }
@@ -575,7 +576,7 @@ impl MqttClient {
         push_mqtt_string(&mut body, &t);
         push_u16(&mut body, packet_id);
         body.extend_from_slice(payload);
-        encode_remaining_length(&mut out, body.len());
+        encode_remaining_length(&mut out, body.len())?;
         out.extend_from_slice(&body);
         self.send_raw(&out)?;
         self.pending
@@ -1123,8 +1124,21 @@ pub struct Frame {
 // encoding helpers (pure, testable without a socket)
 // ----------------------------------------------------------------------
 
-/// Encode a Remaining Length (max four bytes; a fifth is an error).
-pub fn encode_remaining_length(out: &mut Vec<u8>, mut value: usize) {
+/// The largest Remaining Length the wire format can carry: four length
+/// bytes (MQTT 3.1.1 section 2.1), i.e. 128^4 - 1 = 268,435,455. A
+/// fifth byte would be rejected by [`decode_remaining_length`] and by
+/// every conforming broker.
+pub const MAX_REMAINING_LENGTH: usize = 268_435_455;
+
+/// Encode a Remaining Length (max four bytes). Values above
+/// [`MAX_REMAINING_LENGTH`] are rejected with
+/// [`MqttError::PacketTooLarge`]: the encoder never emits a fifth
+/// length byte, so an oversized body (e.g. an unbounded publish
+/// payload) cannot put an invalid packet on the wire.
+pub fn encode_remaining_length(out: &mut Vec<u8>, mut value: usize) -> Result<(), MqttError> {
+    if value > MAX_REMAINING_LENGTH {
+        return Err(MqttError::PacketTooLarge);
+    }
     loop {
         let digit = (value % 128) as u8;
         value /= 128;
@@ -1135,6 +1149,7 @@ pub fn encode_remaining_length(out: &mut Vec<u8>, mut value: usize) {
             break;
         }
     }
+    Ok(())
 }
 
 /// Decode a Remaining Length from `bytes` at offset 1 (after the fixed
@@ -1219,7 +1234,7 @@ pub fn encode_connect(
     // Payload: client identifier.
     push_mqtt_string(&mut body, &id);
     out.push(packet_type::CONNECT << 4);
-    encode_remaining_length(out, body.len());
+    encode_remaining_length(out, body.len())?;
     out.extend_from_slice(&body);
     Ok(())
 }

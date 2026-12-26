@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 extern crate mqtt;
 
 use mqtt::{
-    decode_remaining_length, encode_connect, push_mqtt_string, validate_filter,
-    validate_mqtt_bytes, validate_mqtt_string, validate_publish_topic, MqttClient, MqttError,
-    Poll, MAX_INBOUND_MESSAGES, MAX_PACKET_BYTES,
+    decode_remaining_length, encode_connect, encode_remaining_length, push_mqtt_string,
+    validate_filter, validate_mqtt_bytes, validate_mqtt_string, validate_publish_topic,
+    MqttClient, MqttError, Poll, MAX_INBOUND_MESSAGES, MAX_PACKET_BYTES,
 };
 
 use std::cell::Cell;
@@ -1301,8 +1301,59 @@ fn test_connect_deadline_budget() {
     let _ = handle.join();
 }
 
+// ---------------------------------------------------------------------
+// Remaining Length encoding bound: MQTT 3.1.1 section 2.1 allows at
+// most FOUR length bytes, so the largest encodable value is
+// 128^4 - 1 = 268,435,455. The encoder must reject — never emit — a
+// fifth byte (decode already rejects one), so an oversized publish
+// payload cannot put an invalid packet on the wire.
+// ---------------------------------------------------------------------
+
+fn test_remaining_length_encode_bound() {
+    // Encoder boundary pair: 2^28 - 1 encodes in exactly four bytes;
+    // 2^28 would need a fifth and must be rejected.
+    let mut out = Vec::new();
+    let r = encode_remaining_length(&mut out, 268_435_455);
+    let ok = r.is_ok();
+    let detail = format!("{:02x?}", out);
+    check(
+        "remlen/encode-max-ok",
+        ok && out == hex("ff ff ff 7f"),
+        &detail,
+    );
+    let mut out2 = Vec::new();
+    let r2 = encode_remaining_length(&mut out2, 268_435_456);
+    let ok2 = matches!(r2, Err(MqttError::PacketTooLarge)) && out2.is_empty();
+    check("remlen/encode-over-rejected", ok2, &format!("{:?}", out2.len()));
+
+    // publish() QoS 0 with topic "t": body = 2 (topic prefix) + 1
+    // (topic byte) + payload, so the largest fitting payload is
+    // 268,435,452. One byte over must be REJECTED with an error — not
+    // invalid wire bytes, and nothing may reach the socket.
+    let (mut client, mut peer) = harness_client();
+    client.harness_mark_connected(0);
+    let over_payload = vec![0x5Au8; 268_435_453];
+    let r = client.publish("t", &over_payload, false);
+    let ok = matches!(r, Err(MqttError::PacketTooLarge));
+    let detail = format!("{:?}", r);
+    check("remlen/publish-over-rejected", ok, &detail);
+    let quiet = read_avail(&mut peer, 1, Duration::from_millis(150));
+    check(
+        "remlen/publish-no-wire-bytes",
+        quiet.is_empty(),
+        &format!("{} wire bytes", quiet.len()),
+    );
+
+    // publish_qos1() adds a 2-byte packet id: body = 2 + 1 + 2 + payload.
+    let r = client.publish_qos1("t", &over_payload, false);
+    let ok = matches!(r, Err(MqttError::PacketTooLarge));
+    let detail = format!("{:?}", r);
+    check("remlen/publish-qos1-over-rejected", ok, &detail);
+}
+
 fn main() {
     // Run all tests; failures are counted in FAILURES via check().
+    test_remaining_length_encode_bound();
     test_mqtt_string_length_bound();
     test_utf8_strict_bytes();
     test_connect_deadline_budget();
