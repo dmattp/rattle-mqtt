@@ -1179,10 +1179,133 @@ fn test_utf8_strict_bytes() {
     );
 }
 
+// ---------------------------------------------------------------------
+// connect() deadline: ONE absolute budget across TCP establishment, the
+// CONNECT write and the CONNACK read. All fake peers are loopback; no
+// public-network timing is involved.
+// ---------------------------------------------------------------------
+
+fn test_connect_deadline_budget() {
+    // 1. Expired deadline (zero): connect must fail fast WITHOUT any
+    //    TCP connection attempt reaching the listener.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let mut client = MqttClient::new();
+    let start = Instant::now();
+    let r = client.connect("127.0.0.1", port, "test", 0, true, Duration::from_secs(0));
+    check("deadline/zero-rejected", r == Err(MqttError::Timeout), &format!("{:?}", r));
+    check(
+        "deadline/zero-fast",
+        start.elapsed() < Duration::from_millis(250),
+        &format!("{:?}", start.elapsed()),
+    );
+    // A connection attempt would have completed through the kernel
+    // backlog even without accept(); a nonblocking accept() then either
+    // hands it over or reports nothing pending.
+    let _ = listener.set_nonblocking(true);
+    match listener.accept() {
+        Err(_) => check("deadline/zero-no-socket", true, ""),
+        Ok(_) => check(
+            "deadline/zero-no-socket",
+            false,
+            "listener got a connection despite an expired deadline",
+        ),
+    }
+
+    // 2. Deadline expires while waiting for CONNACK: the peer accepts
+    //    and then stays silent. connect must report Timeout within its
+    //    budget (bounded, not the full peer sleep) and leave the client
+    //    reset — no stale socket, reconnect works.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 64];
+        let _ = stream.read(&mut buf);
+        thread::sleep(Duration::from_secs(3)); // hold the socket past the deadline
+    });
+    let mut client = MqttClient::new();
+    let start = Instant::now();
+    let r = client.connect("127.0.0.1", port, "test", 0, true, Duration::from_millis(300));
+    check("deadline/connack-timeout", r == Err(MqttError::Timeout), &format!("{:?}", r));
+    let elapsed = start.elapsed();
+    check(
+        "deadline/connack-bounded",
+        elapsed < Duration::from_secs(2),
+        &format!("elapsed {:?}", elapsed),
+    );
+    // Cleanup: the failed connect must not leave a live socket behind;
+    // a reconnect against a fresh fake peer must work on the same client.
+    let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port2 = listener2.local_addr().unwrap().port();
+    let handle2 = thread::spawn(move || {
+        let (mut stream, _) = listener2.accept().expect("accept");
+        let mut buf = [0u8; 64];
+        let _ = stream.read(&mut buf);
+        let _ = stream.write_all(&hex("20 02 00 00"));
+        thread::sleep(Duration::from_millis(200));
+    });
+    let r = client.connect("127.0.0.1", port2, "test", 0, true, Duration::from_secs(2));
+    check("deadline/cleanup-reconnect-ok", r == Ok(()), &format!("{:?}", r));
+    let _ = handle2.join();
+    let _ = handle.join();
+
+    // 3. Delayed CONNACK within budget: the peer burns 400 ms (part of
+    //    the budget) before CONNACK; a 3 s deadline must still connect,
+    //    and the client must be usable afterwards.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 64];
+        let _ = stream.read(&mut buf);
+        thread::sleep(Duration::from_millis(400));
+        let _ = stream.write_all(&hex("20 02 00 00"));
+        thread::sleep(Duration::from_millis(1500));
+    });
+    let mut client = MqttClient::new();
+    let start = Instant::now();
+    let r = client.connect("127.0.0.1", port, "test", 0, true, Duration::from_secs(3));
+    check("deadline/delayed-connack-ok", r == Ok(()), &format!("{:?}", r));
+    check(
+        "deadline/delayed-connack-elapsed",
+        start.elapsed() >= Duration::from_millis(350),
+        &format!("elapsed {:?}", start.elapsed()),
+    );
+    let r = client.subscribe("sensors/+", 0);
+    check("deadline/usable-after-connect", r == Ok(1), &format!("{:?}", r));
+    let _ = handle.join();
+
+    // 4. CONNACK arriving after the budget ran out: the peer sleeps
+    //    1500 ms; a 500 ms deadline must expire first.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 64];
+        let _ = stream.read(&mut buf);
+        thread::sleep(Duration::from_millis(1500));
+        let _ = stream.write_all(&hex("20 02 00 00"));
+        thread::sleep(Duration::from_millis(200));
+    });
+    let mut client = MqttClient::new();
+    let start = Instant::now();
+    let r = client.connect("127.0.0.1", port, "test", 0, true, Duration::from_millis(500));
+    check("deadline/late-connack-timeout", r == Err(MqttError::Timeout), &format!("{:?}", r));
+    let elapsed = start.elapsed();
+    check(
+        "deadline/late-connack-bounded",
+        elapsed < Duration::from_millis(1200),
+        &format!("elapsed {:?}", elapsed),
+    );
+    let _ = handle.join();
+}
+
 fn main() {
     // Run all tests; failures are counted in FAILURES via check().
     test_mqtt_string_length_bound();
     test_utf8_strict_bytes();
+    test_connect_deadline_budget();
     test_fixed_vector();
     test_byte_at_a_time();
     test_concatenated_pingresp();

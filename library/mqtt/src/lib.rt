@@ -67,7 +67,7 @@
 
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 /// Hard cap on one incoming packet, checked BEFORE any allocation.
@@ -279,12 +279,23 @@ impl MqttClient {
     /// Connect to `host:port`, send CONNECT (clean session, no will) and
     /// wait for CONNACK within `deadline`.
     ///
+    /// One absolute deadline covers the whole handshake: TCP
+    /// establishment, the CONNECT write and the CONNACK read each get
+    /// only the budget remaining when they start. An expired (zero)
+    /// deadline fails immediately with `Timeout` without touching the
+    /// network. Name resolution happens before the budget is first
+    /// spent: Rattle's std resolves literals and `/etc/hosts` entries
+    /// locally, but other names fall through to the system resolver,
+    /// which this deadline cannot interrupt — for such hostnames,
+    /// enforcement starts after resolution returns.
+    ///
     /// `keepalive` is in seconds; 0 disables pings. A nonzero keepalive
     /// must be at least 1 second.
     ///
     /// On success the client is ready to subscribe/publish. On failure
-    /// the client is reset and NOT connected: the caller must fix the
-    /// cause and call `connect` again (replaying subscriptions).
+    /// the client is reset and NOT connected (no socket is left open):
+    /// the caller must fix the cause and call `connect` again
+    /// (replaying subscriptions).
     pub fn connect(
         &mut self,
         host: &str,
@@ -303,18 +314,62 @@ impl MqttClient {
         if keepalive_secs != 0 && keepalive_secs < 1 {
             return Err(MqttError::Malformed("keepalive must be 0 or >= 1 second"));
         }
-        let id = validate_mqtt_string(client_id)?;
-        if id.is_empty() && client_id.is_empty() {
-            // An empty client id is legal only with clean_session = 1,
-            // which we require; the broker may still refuse it.
+        // Validate the client id and build the CONNECT packet BEFORE any
+        // socket work, so invalid input never reaches the network. An
+        // empty client id is legal only with clean_session = 1, which we
+        // require; the broker may still refuse it.
+        let mut out = Vec::new();
+        encode_connect(&mut out, client_id, keepalive_secs, true)?;
+
+        if deadline.is_zero() {
+            return Err(MqttError::Timeout);
         }
-        let stream = TcpStream::connect((host, port))
-            .map_err(|e| MqttError::Io(format!("connect to {}:{}: {}", host, port, e)))?;
+        let start = Instant::now();
+        let addrs = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| MqttError::Io(format!("resolve {}: {}", host, e)))?;
+        // Establish TCP within the remaining budget, per address.
+        let mut stream: Option<TcpStream> = None;
+        let mut last_err: Option<MqttError> = None;
+        for addr in addrs {
+            let left = deadline.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Err(MqttError::Timeout);
+            }
+            match TcpStream::connect_timeout(&addr, left) {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(e)
+                    if e.kind() == ErrorKind::TimedOut || e.kind() == ErrorKind::WouldBlock =>
+                {
+                    return Err(MqttError::Timeout);
+                }
+                Err(e) => {
+                    last_err =
+                        Some(MqttError::Io(format!("connect to {}:{}: {}", host, port, e)));
+                }
+            }
+        }
+        let mut stream = match stream {
+            Some(s) => s,
+            None => {
+                return Err(match last_err {
+                    Some(e) => e,
+                    None => MqttError::Io(format!("no addresses for {}", host)),
+                })
+            }
+        };
+        let left = deadline.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err(MqttError::Timeout);
+        }
         stream
-            .set_read_timeout(Some(deadline))
+            .set_read_timeout(Some(left))
             .map_err(|e| MqttError::Io(format!("set_read_timeout: {}", e)))?;
         stream
-            .set_write_timeout(Some(deadline))
+            .set_write_timeout(Some(left))
             .map_err(|e| MqttError::Io(format!("set_write_timeout: {}", e)))?;
         stream
             .set_nodelay(true)
@@ -323,17 +378,36 @@ impl MqttClient {
         // through self.stream, so it must be set now.
         self.stream = Some(stream);
 
-        let mut out = Vec::new();
-        encode_connect(&mut out, client_id, keepalive_secs, true)?;
-        self.send_raw(&out)?;
+        // Finish the handshake within the same budget. Any failure
+        // resets the client so no half-open socket is left behind.
+        match self.finish_connect(&out, keepalive_secs, start, deadline) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.reset();
+                Err(e)
+            }
+        }
+    }
 
-        // Wait for CONNACK within the deadline.
-        let start = Instant::now();
+    /// CONNECT write + CONNACK read, sharing one absolute deadline with
+    /// the TCP establishment phase ([`connect`]). `start` is when that
+    /// budget began.
+    fn finish_connect(
+        &mut self,
+        out: &[u8],
+        keepalive_secs: u16,
+        start: Instant,
+        deadline: Duration,
+    ) -> Result<(), MqttError> {
+        self.send_raw(out)?;
+
+        // Wait for CONNACK within the remaining budget.
         let connack = loop {
-            if start.elapsed() >= deadline {
+            let left = deadline.saturating_sub(start.elapsed());
+            if left.is_zero() {
                 return Err(MqttError::Timeout);
             }
-            match self.read_packet(deadline.saturating_sub(start.elapsed())) {
+            match self.read_packet(left) {
                 Ok(Some(frame)) => match frame.kind {
                     packet_type::CONNACK => break frame,
                     packet_type::PINGRESP => continue,
