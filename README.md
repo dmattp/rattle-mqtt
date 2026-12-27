@@ -92,7 +92,7 @@ The package contains `src/lib.rt` and `Rattle.json` only — no build files,
 no local paths, no secrets.
 
 As a Bazel module, the library is also published as `rattle_mqtt` (version
-`0.1.1`, matching the `v0.1.1` tag). Once a registry lists it, a consumer can
+`0.2.1`, matching the `v0.2.1` tag). Once a registry lists it, a consumer can
 depend on it by name; until then, use a `local_path_override` or
 `archive_override` of this repository and resolve the Rattle toolchain in the
 root module (overrides in dependencies are not applied):
