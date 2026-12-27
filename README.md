@@ -174,8 +174,14 @@ MQTT 3.1.1 over native TCP, clean session only:
   decoding (rejects > 4-byte and over-cap lengths)
 - Bounded inbound queue: at most 256 buffered messages
   (`MAX_INBOUND_MESSAGES`); a message that does not fit is dropped, counted
-  (`inbound_dropped`), and reported as `InboundOverflow` — dropped messages
-  are never PUBACKed, so the broker's redelivery preserves at-least-once
+  (`inbound_dropped`), and reported as `InboundOverflow`. Dropped messages
+  are never PUBACKed, but that does not bring them back: this client always
+  requests a clean session, and a broker resends unacknowledged messages
+  only when the client reconnects with its old session (MQTT 3.1.1 §4.4).
+  A message dropped at the limit is therefore **lost**; `InboundOverflow`
+  and `inbound_dropped()` are how a program detects it. The drop can only
+  occur while `await_ack` is waiting, because `poll` hands over queued
+  messages before it reads more.
 
 ## Verification status: tested vs. formally verified
 

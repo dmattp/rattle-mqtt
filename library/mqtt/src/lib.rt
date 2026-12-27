@@ -664,11 +664,16 @@ impl MqttClient {
     pub fn await_ack(&mut self, packet_id: u16, deadline: Duration) -> Result<bool, MqttError> {
         let start = Instant::now();
         loop {
-            if start.elapsed() >= deadline {
+            // One clock read: saturating_sub, then the zero check. A
+            // second read for the subtraction could go negative once the
+            // deadline passes between the two reads, and Rattle's
+            // Duration panics on that. The zero check is also required
+            // because set_read_timeout refuses a zero duration.
+            let left = deadline.saturating_sub(start.elapsed());
+            if left.is_zero() {
                 return Ok(false);
             }
             // Drain one read window.
-            let left = deadline - start.elapsed();
             // A deferred ack may be the one we are waiting for: process
             // it before reading the stream again.
             if let Some(pos) = self.deferred_acks.iter().position(|f| ack_frame_id(f) == Some(packet_id)) {
@@ -807,10 +812,12 @@ impl MqttClient {
         }
         let start = Instant::now();
         loop {
-            if start.elapsed() >= timeout {
+            // One clock read; see await_ack — the subtraction must never
+            // see a second, later clock reading.
+            let left = timeout.saturating_sub(start.elapsed());
+            if left.is_zero() {
                 return Err(MqttError::Timeout);
             }
-            let left = timeout - start.elapsed();
             {
                 let stream = self.stream.as_mut().ok_or(MqttError::Disconnected)?;
                 stream
@@ -971,11 +978,14 @@ impl MqttClient {
                 let mut payload = vec![0u8; frame.payload.len() - idx];
                 payload.copy_from_slice(&frame.payload[idx..]);
                 let retain = frame.flags & 0x01 != 0;
-                // Capacity is checked BEFORE the PUBACK: a message that is
-                // dropped must NOT be acknowledged, or the broker would stop
-                // redelivering it and the at-least-once guarantee would
-                // break (acked-then-dropped). On overflow we count the drop
-                // and report; the broker's redelivery is the recovery path.
+                // Capacity is checked BEFORE the PUBACK: a dropped
+                // message must NOT be acknowledged (acked-then-dropped).
+                // With a clean session the broker will not resend it
+                // anyway (MQTT 3.1.1 §4.4) — the drop is reported to the
+                // caller (InboundOverflow + inbound_dropped()) because
+                // the message is lost. Overflow can only happen while
+                // await_ack is waiting; poll hands over queued messages
+                // before it reads more.
                 if self.inbound.len() >= MAX_INBOUND_MESSAGES {
                     self.inbound_dropped += 1;
                     return Err(MqttError::InboundOverflow);
